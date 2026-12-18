@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+import os
 
 from app.main import app
 from app.sql_security import classify_sql_statements
@@ -34,6 +35,20 @@ def test_phase3_sql_operations():
     assert classified_mutation.status_code == 200
     kinds = [item["kind"] for item in classified_mutation.json()["statements"]]
     assert kinds == ["INSERT", "SELECT"]
+
+    natural_language = client.post(
+        "/api/sql/natural-language",
+        json={
+            "instruction": "Show all rows",
+            "tables": {
+                "dataset": {"columns": ["id", "name"], "rows": [{"id": 1, "name": "Asha"}]}
+            },
+        },
+    )
+    if os.getenv("ANTHROPIC_API_KEY"):
+        assert natural_language.status_code in (200, 502, 422)
+    else:
+        assert natural_language.status_code == 503
 
     windowed = execute_sql_engine(
         rows=rows,

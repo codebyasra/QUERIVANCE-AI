@@ -188,6 +188,44 @@ def undo_apply(session_id: str, owner_token: str) -> dict[str, Any]:
     return get_session(session_id, owner_token)
 
 
+def sync_workspace_datasets(
+    session_id: str,
+    owner_token: str,
+    datasets: list[dict],
+) -> dict[str, Any]:
+    """Set Working and reset Sandbox to a frontend-provided server Working snapshot."""
+    with LOCK:
+        row = _get_owned_row(session_id, owner_token)
+        if not row:
+            raise PermissionError("Workspace session not found or access denied.")
+
+        normalized = copy.deepcopy(datasets)
+        for index, ds in enumerate(normalized):
+            ds.setdefault("id", f"dataset-{index + 1}")
+            ds.setdefault("name", f"dataset_{index + 1}.csv")
+            ds.setdefault("columns", [])
+            ds.setdefault("rows", [])
+            ds.setdefault("uploadedAt", utc_now())
+
+        now = utc_now()
+        with _connect() as conn:
+            conn.execute(
+                """
+                UPDATE workspace_sessions
+                SET working_json = ?, sandbox_json = ?, working_snapshot_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    _encode(normalized),
+                    _encode(copy.deepcopy(normalized)),
+                    _encode(copy.deepcopy(normalized)),
+                    now,
+                    session_id,
+                ),
+            )
+    return get_session(session_id, owner_token)
+
+
 def apply_sandbox(session_id: str, owner_token: str) -> dict[str, Any]:
     with LOCK:
         row = _get_owned_row(session_id, owner_token)

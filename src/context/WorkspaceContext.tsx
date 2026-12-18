@@ -1,4 +1,4 @@
-import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DEFAULT_PROFILE,
   SAMPLE_CHARTS,
@@ -9,6 +9,16 @@ import {
 } from '../data/sampleData'
 import { generateInsights } from '../services/data-processing/analytics'
 import { storage } from '../services/storage/storage'
+import {
+  applyWorkspaceSandbox,
+  createWorkspace,
+  discardWorkspaceSandbox,
+  getWorkspace,
+  syncWorkspaceDatasets,
+  undoWorkspaceApply,
+  WorkspaceDataset,
+  WorkspaceSession,
+} from '../services/api'
 import {
   ActivityItem,
   ChartConfig,
@@ -39,6 +49,8 @@ interface PersistedWorkspace {
 }
 
 const STORAGE_KEY = 'workspace_v1'
+const SESSION_ID_KEY = 'qv_sql_session_id'
+const SESSION_TOKEN_KEY = 'qv_sql_session_token'
 const CURRENT_LAYOUT_VERSION = 3
 const CURRENT_REPORT_VERSION = 2
 
@@ -181,8 +193,28 @@ function initialWorkspace(): PersistedWorkspace {
   }
 }
 
+const toWorkspaceDataset = (dataset: Dataset): WorkspaceDataset => ({
+  id: dataset.id,
+  name: dataset.name,
+  columns: dataset.columns,
+  rows: dataset.rows,
+  uploadedAt: dataset.uploadedAt,
+  isSample: dataset.isSample,
+})
+
+const fromWorkspaceDataset = (dataset: WorkspaceDataset): Dataset => ({
+  id: dataset.id,
+  name: dataset.name,
+  columns: dataset.columns,
+  rows: dataset.rows,
+  uploadedAt: dataset.uploadedAt ?? new Date().toISOString(),
+  isSample: dataset.isSample,
+})
+
 interface WorkspaceContextValue extends PersistedWorkspace {
   activeDataset: Dataset | undefined
+  serverSession: WorkspaceSession | null
+  serverSessionReady: boolean
   insights: InsightItem[]
   toasts: ToastItem[]
   notify: (message: string, tone?: ToastItem['tone']) => void
@@ -211,6 +243,11 @@ interface WorkspaceContextValue extends PersistedWorkspace {
   updateProfile: (patch: Partial<UserProfile>) => void
   logActivity: (action: string, detail: string) => void
   resetDemoWorkspace: () => void
+  syncServerDatasets: (datasets?: Dataset[]) => Promise<WorkspaceSession | null>
+  applyServerSandbox: () => Promise<WorkspaceSession | null>
+  discardServerSandbox: () => Promise<WorkspaceSession | null>
+  undoServerApply: () => Promise<WorkspaceSession | null>
+  refreshServerSession: () => Promise<WorkspaceSession | null>
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null)
@@ -218,6 +255,10 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null)
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<PersistedWorkspace>(initialWorkspace)
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [serverSession, setServerSession] = useState<WorkspaceSession | null>(null)
+  const [serverSessionReady, setServerSessionReady] = useState(false)
+  const sessionCreationRef = useRef<Promise<WorkspaceSession> | null>(null)
+  const sessionRef = useRef<{ id: string; token: string } | null>(null)
 
   useEffect(() => {
     // Strip heavy undo history beyond 5 steps before persisting
@@ -240,6 +281,169 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setToasts(prev => prev.filter(t => t.id !== id))
     }, 3600)
   }, [])
+
+  const replaceDatasetsFromServer = useCallback((datasets: WorkspaceDataset[]) => {
+    setState(prev => {
+      const nextDatasets = datasets.map(fromWorkspaceDataset)
+      const previousById = new Map(prev.datasets.map(dataset => [dataset.id, dataset]))
+      const preservedDatasets = nextDatasets.map(nextDataset => {
+        const previous = previousById.get(nextDataset.id)
+        return previous
+          ? {
+              ...nextDataset,
+              history: previous.history,
+              future: previous.future,
+            }
+          : nextDataset
+      })
+      return {
+        ...prev,
+        datasets: preservedDatasets,
+        activeDatasetId:
+          preservedDatasets.some(dataset => dataset.id === prev.activeDatasetId)
+            ? prev.activeDatasetId
+            : preservedDatasets[0]?.id ?? prev.activeDatasetId,
+      }
+    })
+  }, [])
+
+  const ensureServerSession = useCallback(async (): Promise<WorkspaceSession | null> => {
+    if (serverSession && sessionRef.current) return serverSession
+    if (sessionCreationRef.current) return sessionCreationRef.current
+
+    const storedId = sessionStorage.getItem(SESSION_ID_KEY)
+    const storedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
+    if (storedId && storedToken) {
+      try {
+        const restored = await getWorkspace(storedId, storedToken)
+        if (!restored) throw new Error('Invalid workspace session')
+        sessionRef.current = { id: storedId, token: storedToken }
+        setServerSession(restored)
+        setServerSessionReady(true)
+        return restored
+      } catch {
+        sessionStorage.removeItem(SESSION_ID_KEY)
+        sessionStorage.removeItem(SESSION_TOKEN_KEY)
+        sessionRef.current = null
+      }
+    }
+
+    sessionCreationRef.current = createWorkspace(
+      state.datasets.map(toWorkspaceDataset)
+    )
+    try {
+      const created = await sessionCreationRef.current
+      if (!created.owner_token) throw new Error('Workspace owner token missing')
+      sessionRef.current = { id: created.session_id, token: created.owner_token }
+      sessionStorage.setItem(SESSION_ID_KEY, created.session_id)
+      sessionStorage.setItem(SESSION_TOKEN_KEY, created.owner_token)
+      setServerSession(created)
+      setServerSessionReady(true)
+      return created
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not create workspace session', 'error')
+      setServerSessionReady(true)
+      return null
+    } finally {
+      sessionCreationRef.current = null
+    }
+  }, [notify, serverSession, state.datasets])
+
+  useEffect(() => {
+    let cancelled = false
+    ensureServerSession().then(session => {
+      if (cancelled || !session) return
+      // Session restoration uses server Working as the frontend source of truth.
+      if (session.working?.length) replaceDatasetsFromServer(session.working)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, []) // Session restoration is intentionally run once per provider mount.
+
+  const syncServerDatasets = useCallback(async (
+    datasets?: Dataset[]
+  ): Promise<WorkspaceSession | null> => {
+    const session = await ensureServerSession()
+    const credentials = sessionRef.current
+    if (!session || !credentials) return null
+    try {
+      const source = datasets ?? state.datasets
+      const synced = await syncWorkspaceDatasets(
+        credentials.id,
+        credentials.token,
+        source.map(toWorkspaceDataset)
+      )
+      setServerSession(synced)
+      return synced
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not synchronize workspace', 'error')
+      return null
+    }
+  }, [ensureServerSession, notify, state.datasets])
+
+  useEffect(() => {
+    if (!serverSessionReady || !sessionRef.current) return
+    void syncServerDatasets(state.datasets)
+  }, [state.datasets, serverSessionReady]) // Sync dataset changes only.
+
+  const applyServerSandbox = useCallback(async (): Promise<WorkspaceSession | null> => {
+    const credentials = sessionRef.current
+    if (!credentials) return null
+    try {
+      const applied = await applyWorkspaceSandbox(credentials.id, credentials.token)
+      setServerSession(applied)
+      replaceDatasetsFromServer(applied.working)
+      notify('Sandbox changes applied to Working data', 'success')
+      return applied
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not apply sandbox changes', 'error')
+      return null
+    }
+  }, [notify, replaceDatasetsFromServer])
+
+  const discardServerSandbox = useCallback(async (): Promise<WorkspaceSession | null> => {
+    const credentials = sessionRef.current
+    if (!credentials) return null
+    try {
+      const discarded = await discardWorkspaceSandbox(credentials.id, credentials.token)
+      setServerSession(discarded)
+      replaceDatasetsFromServer(discarded.working)
+      notify('Sandbox discarded', 'info')
+      return discarded
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not discard sandbox', 'error')
+      return null
+    }
+  }, [notify, replaceDatasetsFromServer])
+
+  const undoServerApply = useCallback(async (): Promise<WorkspaceSession | null> => {
+    const credentials = sessionRef.current
+    if (!credentials) return null
+    try {
+      const undone = await undoWorkspaceApply(credentials.id, credentials.token)
+      setServerSession(undone)
+      replaceDatasetsFromServer(undone.working)
+      notify('Last applied workspace change undone', 'success')
+      return undone
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not undo applied changes', 'error')
+      return null
+    }
+  }, [notify, replaceDatasetsFromServer])
+
+  const refreshServerSession = useCallback(async (): Promise<WorkspaceSession | null> => {
+    const credentials = sessionRef.current
+    if (!credentials) return null
+    try {
+      const refreshed = await getWorkspace(credentials.id, credentials.token)
+      setServerSession(refreshed)
+      return refreshed
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not refresh workspace', 'error')
+      return null
+    }
+  }, [notify])
 
   const logActivity = useCallback((action: string, detail: string) => {
     setState(prev => ({
@@ -721,6 +925,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const value: WorkspaceContextValue = {
     ...state,
     activeDataset,
+    serverSession,
+    serverSessionReady,
     insights,
     toasts,
     notify,
@@ -749,6 +955,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     updateProfile,
     logActivity,
     resetDemoWorkspace,
+    syncServerDatasets,
+    applyServerSandbox,
+    discardServerSandbox,
+    undoServerApply,
+    refreshServerSession,
   }
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>

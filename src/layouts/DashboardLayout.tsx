@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
   BarChart3,
+  Code2,
   Database,
   ExternalLink,
   FileBarChart,
@@ -22,6 +23,7 @@ const appNav = [
   ['overview', 'Overview', LayoutDashboard],
   ['workspace', 'Dashboard Workspace', Grid3x3],
   ['datasets', 'My Datasets', Database],
+  ['sql', 'SQL Workspace', Code2],
   ['documents', 'Document Library', FileText],
   ['visualizations', 'Visualizations', BarChart3],
   ['insights', 'AI Insights', Lightbulb],
@@ -33,6 +35,7 @@ const mobileTabs = [
   ['overview', 'Overview', LayoutDashboard],
   ['workspace', 'Grid', Grid3x3],
   ['datasets', 'Datasets', Database],
+  ['sql', 'SQL', Code2],
   ['insights', 'Insights', Lightbulb],
   ['reports', 'Reports', FileBarChart],
 ] as const

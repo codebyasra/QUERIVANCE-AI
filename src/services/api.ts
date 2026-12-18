@@ -57,6 +57,32 @@ export async function classifySQL(sql: string): Promise<{ status: string; statem
   return response.json()
 }
 
+export interface NaturalLanguageSQLResponse {
+  status: string
+  sql: string
+  statements: SQLStatementClassification[]
+}
+
+export async function generateNaturalLanguageSQL(
+  instruction: string,
+  tables?: Record<string, { columns: string[]; rows: Record<string, unknown>[] }>,
+  sessionId?: string,
+  ownerToken?: string
+): Promise<NaturalLanguageSQLResponse> {
+  const headers = new Headers({ 'Content-Type': 'application/json' })
+  if (ownerToken) headers.set('X-Workspace-Owner-Token', ownerToken)
+  const response = await fetch(`${API_BASE_URL}/api/sql/natural-language`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ instruction, session_id: sessionId, tables }),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.detail || 'Claude SQL generation failed')
+  }
+  return response.json()
+}
+
 export interface AnalystPayload {
   dataset_name: string
   columns: string[]
@@ -239,5 +265,17 @@ export function undoWorkspaceApply(sessionId: string, ownerToken: string) {
     `/api/workspaces/${encodeURIComponent(sessionId)}/undo`,
     ownerToken,
     { method: 'POST', body: '{}' }
+  )
+}
+
+export function syncWorkspaceDatasets(
+  sessionId: string,
+  ownerToken: string,
+  datasets: WorkspaceDataset[]
+) {
+  return workspaceRequest<WorkspaceSession>(
+    `/api/workspaces/${encodeURIComponent(sessionId)}/datasets/sync`,
+    ownerToken,
+    { method: 'POST', body: JSON.stringify({ datasets }) }
   )
 }

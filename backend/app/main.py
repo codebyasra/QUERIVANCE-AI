@@ -13,6 +13,7 @@ from app.workspace_sessions import (
     discard_sandbox,
     get_session,
     run_sandbox_sql,
+    sync_workspace_datasets,
     undo_apply,
 )
 from fastapi import Header
@@ -73,6 +74,16 @@ class SandboxSQLRequest(BaseModel):
     confirmed: bool = False
 
 
+class WorkspaceSyncRequest(BaseModel):
+    datasets: list[dict] = []
+
+
+class NaturalLanguageSQLRequest(BaseModel):
+    instruction: str
+    session_id: str | None = None
+    tables: dict[str, dict] | None = None
+
+
 class SQLClassifyRequest(BaseModel):
     sql: str
 
@@ -114,6 +125,120 @@ def classify_sql(request: SQLClassifyRequest):
         }
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.post("/api/sql/natural-language")
+def natural_language_sql(
+    request: NaturalLanguageSQLRequest,
+    x_workspace_owner_token: str | None = Header(default=None, alias="X-Workspace-Owner-Token"),
+):
+    import json
+    import os
+    import urllib.request
+    import urllib.error
+
+    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Claude natural-language SQL is not configured. Set ANTHROPIC_API_KEY.",
+        )
+
+    tables = request.tables or {}
+    if request.session_id:
+        if not x_workspace_owner_token:
+            raise HTTPException(status_code=403, detail="Workspace owner token is required.")
+        try:
+            session = get_session(request.session_id, x_workspace_owner_token)
+            tables = {
+                ds["name"]: {"columns": ds["columns"], "rows": ds["rows"][:5]}
+                for ds in session["sandbox"]
+            }
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error))
+
+    if not request.instruction.strip():
+        raise HTTPException(status_code=400, detail="A natural-language instruction is required.")
+
+    schema_lines = []
+    for table_name, table in tables.items():
+        columns = table.get("columns") or []
+        schema_lines.append(f"- {table_name}: " + ", ".join(str(c) for c in columns))
+
+    prompt = (
+        "You are a DuckDB SQL generator. Generate exactly one safe executable DuckDB SQL statement "
+        "for the user's instruction. Use only the tables and columns below. Do not inspect or invent "
+        "data values, do not fabricate query results, and do not use external files or extensions. "
+        "Return SQL only, without markdown or explanations.\n\n"
+        "Available tables and columns:\n"
+        + ("\n".join(schema_lines) if schema_lines else "- No tables available")
+        + "\n\nInstruction:\n"
+        + request.instruction
+    )
+
+    payload = json.dumps({
+        "model": os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest"),
+        "max_tokens": 800,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": prompt}],
+    }).encode("utf-8")
+    http_request = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": os.getenv("ANTHROPIC_VERSION", "2023-06-01"),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(http_request, timeout=30) as response:
+            anthropic_response = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        body = error.read().decode("utf-8", errors="replace")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Claude request failed ({error.code}).",
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"Claude request failed: {sanitize_sql_error(error)}")
+
+    content = anthropic_response.get("content") or []
+    generated = "".join(
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text"
+    ).strip()
+    generated = generated.strip()
+    if generated.startswith("```"):
+        generated = generated.split("\n", 1)[-1].strip()
+        if generated.endswith("```"):
+            generated = generated[:-3].strip()
+
+    try:
+        statements = classify_sql_statements(generated)
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Claude generated SQL was rejected: {sanitize_sql_error(error)}",
+        )
+
+    return {
+        "status": "success",
+        "sql": generated,
+        "statements": [
+            {
+                "text": info.text,
+                "kind": info.kind,
+                "read_only": info.read_only,
+                "mutating": info.mutating,
+                "destructive": info.destructive,
+                "requires_confirmation": info.requires_confirmation,
+            }
+            for info in statements
+        ],
+    }
 
 
 @app.post("/api/workspaces")
@@ -193,6 +318,24 @@ def undo_workspace_apply(
         raise HTTPException(status_code=403, detail=str(error))
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.post("/api/workspaces/{session_id}/datasets/sync")
+def sync_workspace_dataset_state(
+    session_id: str,
+    request: WorkspaceSyncRequest,
+    x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token"),
+):
+    try:
+        return sync_workspace_datasets(
+            session_id,
+            x_workspace_owner_token,
+            request.datasets,
+        )
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 

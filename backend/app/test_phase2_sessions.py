@@ -140,6 +140,24 @@ def test_phase2_workspace_sessions():
     undone_customers = next(ds for ds in undone.json()["working"] if ds["id"] == "customers")
     assert len(undone_customers["rows"]) == 2
 
+    synced = client.post(
+        f"/api/workspaces/{session_id}/datasets/sync",
+        headers=headers,
+        json={
+            "datasets": [
+                {
+                    "id": "customers",
+                    "name": "customers.csv",
+                    "columns": ["id", "name", "status"],
+                    "rows": [{"id": 1, "name": "Asha", "status": "active"}],
+                }
+            ]
+        },
+    )
+    assert synced.status_code == 200
+    assert len(synced.json()["working"]) == 1
+    assert "status" in synced.json()["working"][0]["columns"]
+
     print("PHASE 2 WORKSPACE SESSION TESTS PASSED")
 
 

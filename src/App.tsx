@@ -14,6 +14,7 @@ const SignIn = lazy(() => import('./pages/public/SignIn'))
 const Overview = lazy(() => import('./pages/dashboard/Overview'))
 const Workspace = lazy(() => import('./pages/dashboard/Workspace'))
 const Datasets = lazy(() => import('./pages/dashboard/Datasets'))
+const SQLWorkspace = lazy(() => import('./pages/dashboard/SQLWorkspace'))
 const Documents = lazy(() => import('./pages/dashboard/Documents'))
 const Visualizations = lazy(() => import('./pages/dashboard/Visualizations'))
 const Insights = lazy(() => import('./pages/dashboard/Insights'))
@@ -44,6 +45,7 @@ export default function App() {
                 <Route path="overview" element={<Overview />} />
                 <Route path="workspace" element={<Workspace />} />
                 <Route path="datasets" element={<Datasets />} />
+                <Route path="sql" element={<SQLWorkspace />} />
                 <Route path="documents" element={<Documents />} />
                 <Route path="visualizations" element={<Visualizations />} />
                 <Route path="insights" element={<Insights />} />
