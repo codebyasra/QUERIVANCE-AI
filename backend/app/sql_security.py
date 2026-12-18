@@ -1,6 +1,8 @@
 import re
 import os
 import duckdb
+from dataclasses import dataclass
+from typing import Literal
 
 ALLOWED_FIRST_KEYWORDS = {
     "select",
@@ -11,6 +13,7 @@ ALLOWED_FIRST_KEYWORDS = {
     "update",
     "delete",
     "truncate",
+    "merge",
     "drop",
     "describe",
     "show",
@@ -64,6 +67,74 @@ BLOCKED_FUNCTIONS = {
     "delta_scan",
     "http_get",
 }
+
+
+StatementKind = Literal[
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE",
+    "CREATE", "ALTER", "DROP", "TRUNCATE", "DESCRIBE", "SHOW",
+    "EXPLAIN", "OTHER",
+]
+
+
+@dataclass(frozen=True)
+class SQLStatementInfo:
+    text: str
+    kind: StatementKind
+    read_only: bool
+    mutating: bool
+    destructive: bool
+    requires_confirmation: bool
+
+
+def classify_sql_statements(sql: str) -> list[SQLStatementInfo]:
+    """Classify SQL with DuckDB's parser, with a strict validator cross-check."""
+    statements = validate_sql_statements(sql)
+    parsed = duckdb.extract_statements(sql)
+    if len(parsed) != len(statements):
+        raise ValueError("Could not reliably classify every SQL statement.")
+
+    first_keyword_map = {
+        "select": "SELECT",
+        "with": "WITH",
+        "insert": "INSERT",
+        "update": "UPDATE",
+        "delete": "DELETE",
+        "merge": "MERGE",
+        "create": "CREATE",
+        "alter": "ALTER",
+        "drop": "DROP",
+        "truncate": "TRUNCATE",
+        "describe": "DESCRIBE",
+        "show": "SHOW",
+        "explain": "EXPLAIN",
+    }
+    result: list[SQLStatementInfo] = []
+    for text, parsed_stmt in zip(statements, parsed):
+        masked = strip_sql_comments_and_literals(text)
+        first = _first_keyword(masked)
+        kind = first_keyword_map.get(first, "OTHER")
+        read_only = kind in {"SELECT", "WITH", "DESCRIBE", "SHOW", "EXPLAIN"}
+        mutating = kind in {
+            "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE",
+            "ALTER", "DROP", "TRUNCATE",
+        }
+        destructive = kind in {"DELETE", "DROP", "TRUNCATE", "MERGE"} or (
+            kind == "ALTER" and bool(re.search(r"\bdrop\s+column\b", masked, re.I))
+        )
+        requires_confirmation = kind in {"UPDATE", "DELETE", "DROP", "TRUNCATE", "MERGE"} or (
+            kind == "ALTER" and bool(
+                re.search(r"\b(?:drop\s+column|rename\s+(?:table|column)|alter\s+column\s+type)\b", masked, re.I)
+            )
+        )
+        result.append(SQLStatementInfo(
+            text=text,
+            kind=kind,
+            read_only=read_only,
+            mutating=mutating,
+            destructive=destructive,
+            requires_confirmation=requires_confirmation,
+        ))
+    return result
 
 
 READ_ONLY_STATEMENT_TYPES = {
@@ -337,7 +408,7 @@ def is_destructive_sql(statements: list[str]) -> bool:
     for stmt in statements:
         masked = strip_sql_comments_and_literals(stmt)
         first = _first_keyword(masked)
-        if first in {"delete", "drop", "truncate"}:
+        if first in {"delete", "drop", "truncate", "merge"}:
             return True
         if first == "alter" and re.search(r"\bdrop\s+column\b", masked, re.IGNORECASE):
             return True
@@ -349,6 +420,6 @@ def is_mutating_sql(statements: list[str]) -> bool:
     for stmt in statements:
         masked = strip_sql_comments_and_literals(stmt)
         first = _first_keyword(masked)
-        if first in {"create", "alter", "insert", "update", "delete", "truncate", "drop"}:
+        if first in {"create", "alter", "insert", "update", "delete", "truncate", "drop", "merge"}:
             return True
     return False

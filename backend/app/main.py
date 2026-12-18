@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from app.analytics import analyze_dataset, execute_sql, run_analyst_operation, run_query
 from app.sql_engine import serialize_dataframe
-from app.sql_security import sanitize_sql_error
+from app.sql_security import classify_sql_statements, sanitize_sql_error
 from app.workspace_sessions import (
     apply_sandbox,
     create_session,
@@ -73,6 +73,10 @@ class SandboxSQLRequest(BaseModel):
     confirmed: bool = False
 
 
+class SQLClassifyRequest(BaseModel):
+    sql: str
+
+
 @app.get("/")
 def home():
     return {
@@ -88,6 +92,28 @@ def health():
         "backend": "FastAPI",
         "application": "Queryvance AI"
     }
+
+
+@app.post("/api/sql/classify")
+def classify_sql(request: SQLClassifyRequest):
+    try:
+        infos = classify_sql_statements(request.sql)
+        return {
+            "status": "success",
+            "statements": [
+                {
+                    "text": info.text,
+                    "kind": info.kind,
+                    "read_only": info.read_only,
+                    "mutating": info.mutating,
+                    "destructive": info.destructive,
+                    "requires_confirmation": info.requires_confirmation,
+                }
+                for info in infos
+            ],
+        }
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
 @app.post("/api/workspaces")

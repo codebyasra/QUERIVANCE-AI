@@ -35,6 +35,28 @@ export interface SandboxQueryResponse {
   original_unchanged?: boolean
 }
 
+export interface SQLStatementClassification {
+  text: string
+  kind: string
+  read_only: boolean
+  mutating: boolean
+  destructive: boolean
+  requires_confirmation: boolean
+}
+
+export async function classifySQL(sql: string): Promise<{ status: string; statements: SQLStatementClassification[] }> {
+  const response = await fetch(`${API_BASE_URL}/api/sql/classify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql }),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.detail || 'SQL classification failed')
+  }
+  return response.json()
+}
+
 export interface AnalystPayload {
   dataset_name: string
   columns: string[]

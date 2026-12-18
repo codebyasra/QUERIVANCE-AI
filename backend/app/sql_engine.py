@@ -98,6 +98,12 @@ def execute_read_only_sql(
             "truncated": truncated,
             "execution_time_ms": round((time.perf_counter() - started) * 1000, 2),
         }
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
 
@@ -211,6 +217,7 @@ def execute_sql_engine(
 
     conn = _create_secure_connection()
     try:
+        conn.execute("BEGIN TRANSACTION")
         active_alias = sanitize_table_name(dataset_name)
         active_df = prepare_dataframe(columns, rows)
 
@@ -370,6 +377,7 @@ def execute_sql_engine(
 
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
 
+        conn.execute("COMMIT")
         return {
             "status": "success",
             "sql": "; ".join(statements),
@@ -393,5 +401,11 @@ def execute_sql_engine(
             "created_indexes": created_indexes,
             "active_dropped": active_dropped,
         }
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()

@@ -11,6 +11,7 @@ from typing import Any
 
 from app.sql_engine import execute_sql_engine
 from app.sql_security import (
+    classify_sql_statements,
     is_destructive_sql,
     sanitize_sql_error,
     validate_sql_statements,
@@ -247,8 +248,10 @@ def run_sandbox_sql(
         }
 
     statements = validate_sql_statements(sql)
+    classifications = classify_sql_statements(sql)
+    requires_confirmation = any(info.requires_confirmation for info in classifications)
     destructive = is_destructive_sql(statements)
-    if destructive and not confirmed:
+    if requires_confirmation and not confirmed:
         affected_rows = len(active["rows"])
         delete_match = re.search(
             r"^\s*delete\s+from\s+(?:dataset|\"dataset\")(?:\s+where\s+(.+))?$",
@@ -287,6 +290,17 @@ def run_sandbox_sql(
             "affected_rows": affected_rows,
             "sql": "; ".join(statements),
             "sandbox": sandbox,
+            "statements": [
+                {
+                    "text": info.text,
+                    "kind": info.kind,
+                    "read_only": info.read_only,
+                    "mutating": info.mutating,
+                    "destructive": info.destructive,
+                    "requires_confirmation": info.requires_confirmation,
+                }
+                for info in classifications
+            ],
         }
 
     try:
@@ -341,5 +355,17 @@ def run_sandbox_sql(
             )
 
     result["sandbox"] = sandbox
+    result["statements"] = [
+        {
+            "text": info.text,
+            "kind": info.kind,
+            "read_only": info.read_only,
+            "mutating": info.mutating,
+            "destructive": info.destructive,
+            "requires_confirmation": info.requires_confirmation,
+        }
+        for info in classifications
+    ]
+    result["transaction"] = "committed"
     result["original_unchanged"] = _decode(row["original_json"]) is not None
     return result
