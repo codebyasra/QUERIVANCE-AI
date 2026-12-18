@@ -1,0 +1,761 @@
+import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import {
+  DEFAULT_PROFILE,
+  SAMPLE_CHARTS,
+  SAMPLE_DATASETS,
+  SAMPLE_DOCUMENTS,
+  SAMPLE_REPORTS,
+  SAMPLE_WIDGETS,
+} from '../data/sampleData'
+import { generateInsights } from '../services/data-processing/analytics'
+import { storage } from '../services/storage/storage'
+import {
+  ActivityItem,
+  ChartConfig,
+  DashboardWidget,
+  Dataset,
+  DocumentItem,
+  GridLayoutItem,
+  InsightItem,
+  ReportDraft,
+  Row,
+  ToastItem,
+  UserProfile,
+} from '../types/workspace'
+
+interface PersistedWorkspace {
+  datasets: Dataset[]
+  activeDatasetId: string
+  charts: ChartConfig[]
+  widgets: DashboardWidget[]
+  layoutVersion?: number
+  documents: DocumentItem[]
+  reports: ReportDraft[]
+  reportVersion?: number
+  pinnedInsightIds: string[]
+  dismissedInsightIds: string[]
+  profile: UserProfile
+  activity: ActivityItem[]
+}
+
+const STORAGE_KEY = 'workspace_v1'
+const CURRENT_LAYOUT_VERSION = 3
+const CURRENT_REPORT_VERSION = 2
+
+function arrangeWidgetsCleanly(widgets: DashboardWidget[]): DashboardWidget[] {
+  const kpis = widgets.filter(w => w.kind === 'kpi')
+  const chartWidgets = widgets.filter(w => w.kind === 'chart')
+  const others = widgets.filter(w => w.kind !== 'kpi' && w.kind !== 'chart')
+
+  const result: DashboardWidget[] = []
+  let y = 0
+
+  for (let i = 0; i < kpis.length; i += 4) {
+    const row = kpis.slice(i, i + 4)
+    const width = Math.floor(12 / row.length)
+    row.forEach((item, idx) => {
+      result.push({
+        ...item,
+        layout: {
+          ...item.layout,
+          i: item.id,
+          x: idx * width,
+          y,
+          w: width,
+          h: 2,
+          minW: item.layout.minW ?? 2,
+          minH: item.layout.minH ?? 2,
+        },
+      })
+    })
+    y += 2
+  }
+
+  for (let i = 0; i < chartWidgets.length; i += 2) {
+    const row = chartWidgets.slice(i, i + 2)
+    const width = row.length === 1 ? 12 : 6
+    const h = 4
+    row.forEach((item, idx) => {
+      result.push({
+        ...item,
+        layout: {
+          ...item.layout,
+          i: item.id,
+          x: idx * width,
+          y,
+          w: width,
+          h,
+          minW: item.layout.minW ?? 4,
+          minH: item.layout.minH ?? 3,
+        },
+      })
+    })
+    y += h
+  }
+
+  for (const item of others) {
+    const h = Math.max(2, item.layout.h || 2)
+    result.push({
+      ...item,
+      layout: {
+        ...item.layout,
+        i: item.id,
+        x: 0,
+        y,
+        w: 12,
+        h,
+        minW: item.layout.minW ?? 3,
+        minH: item.layout.minH ?? 2,
+      },
+    })
+    y += h
+  }
+
+  return result
+}
+
+function findNextGridSlot(widgets: DashboardWidget[], w: number, h: number, cols = 12): { x: number; y: number } {
+  const maxY = widgets.reduce((max, item) => Math.max(max, item.layout.y + item.layout.h), 0)
+  for (let y = 0; y <= maxY + 1; y++) {
+    for (let x = 0; x <= cols - w; x++) {
+      const overlaps = widgets.some(({ layout }) => {
+        return x < layout.x + layout.w && x + w > layout.x && y < layout.y + layout.h && y + h > layout.y
+      })
+      if (!overlaps) return { x, y }
+    }
+  }
+  return { x: 0, y: maxY }
+}
+
+function initialWorkspace(): PersistedWorkspace {
+  const saved = storage.get<Partial<PersistedWorkspace> | null>(STORAGE_KEY, null)
+  const datasets = saved?.datasets?.length ? saved.datasets : SAMPLE_DATASETS
+  const rawWidgets = saved?.widgets ?? SAMPLE_WIDGETS
+  const widgets =
+    saved?.widgets && saved.layoutVersion !== CURRENT_LAYOUT_VERSION
+      ? arrangeWidgetsCleanly(rawWidgets)
+      : rawWidgets
+
+  const rawReports = saved?.reports ?? SAMPLE_REPORTS
+  const reports =
+    saved?.reports && saved.reportVersion !== CURRENT_REPORT_VERSION
+      ? rawReports.map(rep => {
+          if (rep.id !== 'rep-q2-exec' || rep.sections.some(s => s.id === 'sec-4' || s.kind === 'watchlist')) {
+            return rep
+          }
+          const catIdx = rep.sections.findIndex(s => s.id === 'sec-3' || s.chartId === 'chart-cat-share')
+          const insertAt = catIdx >= 0 ? catIdx + 1 : rep.sections.length
+          const nextSections = rep.sections.slice()
+          nextSections.splice(insertAt, 0, {
+            id: 'sec-4',
+            kind: 'watchlist',
+            title: 'Quality Watchlist',
+          })
+          return { ...rep, sections: nextSections }
+        })
+      : rawReports
+
+  return {
+    datasets,
+    activeDatasetId:
+      saved?.activeDatasetId && datasets.some(d => d.id === saved.activeDatasetId)
+        ? saved.activeDatasetId
+        : datasets[0].id,
+    charts: saved?.charts ?? SAMPLE_CHARTS,
+    widgets,
+    layoutVersion: CURRENT_LAYOUT_VERSION,
+    documents: saved?.documents ?? SAMPLE_DOCUMENTS,
+    reports,
+    reportVersion: CURRENT_REPORT_VERSION,
+    pinnedInsightIds: saved?.pinnedInsightIds ?? [],
+    dismissedInsightIds: saved?.dismissedInsightIds ?? [],
+    profile: saved?.profile ? { ...DEFAULT_PROFILE, ...saved.profile } : DEFAULT_PROFILE,
+    activity: saved?.activity ?? [
+      {
+        id: 'act-init-1',
+        action: 'Workspace initialized',
+        detail: 'Loaded 3 sample datasets, 3 documents, and 4 starter visualizations.',
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  }
+}
+
+interface WorkspaceContextValue extends PersistedWorkspace {
+  activeDataset: Dataset | undefined
+  insights: InsightItem[]
+  toasts: ToastItem[]
+  notify: (message: string, tone?: ToastItem['tone']) => void
+  dismissToast: (id: string) => void
+  setActiveDatasetId: (id: string) => void
+  addDataset: (ds: Dataset) => void
+  removeDataset: (id: string) => void
+  applyDatasetTransform: (id: string, nextColumns: string[], nextRows: Row[], label: string) => void
+  undoDataset: (id: string) => void
+  redoDataset: (id: string) => void
+  saveChart: (chart: Omit<ChartConfig, 'id' | 'createdAt'> & { id?: string }) => ChartConfig
+  deleteChart: (id: string) => void
+  addWidget: (widget: Omit<DashboardWidget, 'id'>) => void
+  removeWidget: (id: string) => void
+  updateWidgetLayouts: (layouts: GridLayoutItem[]) => void
+  autoGenerateDashboard: (datasetId: string) => void
+  resetDashboardWidgets: () => void
+  addDocument: (doc: DocumentItem) => void
+  removeDocument: (id: string) => void
+  togglePinInsight: (id: string) => void
+  dismissInsight: (id: string) => void
+  restoreInsights: () => void
+  saveReport: (report: ReportDraft) => void
+  createReport: (title?: string) => ReportDraft
+  deleteReport: (id: string) => void
+  updateProfile: (patch: Partial<UserProfile>) => void
+  logActivity: (action: string, detail: string) => void
+  resetDemoWorkspace: () => void
+}
+
+const WorkspaceContext = createContext<WorkspaceContextValue | null>(null)
+
+export function WorkspaceProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<PersistedWorkspace>(initialWorkspace)
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+
+  useEffect(() => {
+    // Strip heavy undo history beyond 5 steps before persisting
+    const compactDatasets = state.datasets.map(d => ({
+      ...d,
+      history: d.history?.slice(-5),
+      future: d.future?.slice(-5),
+    }))
+    storage.set(STORAGE_KEY, { ...state, datasets: compactDatasets })
+  }, [state])
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts(prev => prev.filter(t => t.id !== id))
+  }, [])
+
+  const notify = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+    setToasts(prev => [...prev.slice(-3), { id, message, tone }])
+    setTimeout(() => {
+      setToasts(prev => prev.filter(t => t.id !== id))
+    }, 3600)
+  }, [])
+
+  const logActivity = useCallback((action: string, detail: string) => {
+    setState(prev => ({
+      ...prev,
+      activity: [
+        {
+          id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          action,
+          detail,
+          timestamp: new Date().toISOString(),
+        },
+        ...prev.activity,
+      ].slice(0, 25),
+    }))
+  }, [])
+
+  const setActiveDatasetId = useCallback((id: string) => {
+    setState(prev => ({ ...prev, activeDatasetId: id }))
+  }, [])
+
+  const addDataset = useCallback(
+    (ds: Dataset) => {
+      setState(prev => ({
+        ...prev,
+        datasets: [ds, ...prev.datasets],
+        activeDatasetId: ds.id,
+        activity: [
+          {
+            id: `act-${Date.now()}`,
+            action: 'Uploaded dataset',
+            detail: `${ds.name} (${ds.rows.length} rows × ${ds.columns.length} columns)`,
+            timestamp: new Date().toISOString(),
+          },
+          ...prev.activity,
+        ].slice(0, 25),
+      }))
+      notify(`Loaded "${ds.name}" (${ds.rows.length} rows)`, 'success')
+    },
+    [notify]
+  )
+
+  const removeDataset = useCallback(
+    (id: string) => {
+      setState(prev => {
+        const remaining = prev.datasets.filter(d => d.id !== id)
+        if (!remaining.length) return prev
+        return {
+          ...prev,
+          datasets: remaining,
+          activeDatasetId: prev.activeDatasetId === id ? remaining[0].id : prev.activeDatasetId,
+        }
+      })
+      notify('Dataset removed from workspace', 'info')
+    },
+    [notify]
+  )
+
+  const applyDatasetTransform = useCallback(
+    (id: string, nextColumns: string[], nextRows: Row[], label: string) => {
+      setState(prev => ({
+        ...prev,
+        datasets: prev.datasets.map(d => {
+          if (d.id !== id) return d
+          const prevSnap = { columns: d.columns, rows: d.rows, label }
+          return {
+            ...d,
+            columns: nextColumns,
+            rows: nextRows,
+            history: [...(d.history ?? []), prevSnap].slice(-10),
+            future: [],
+          }
+        }),
+        activity: [
+          {
+            id: `act-${Date.now()}`,
+            action: 'Dataset transformed',
+            detail: label,
+            timestamp: new Date().toISOString(),
+          },
+          ...prev.activity,
+        ].slice(0, 25),
+      }))
+      notify(label, 'success')
+    },
+    [notify]
+  )
+
+  const undoDataset = useCallback(
+    (id: string) => {
+      setState(prev => ({
+        ...prev,
+        datasets: prev.datasets.map(d => {
+          if (d.id !== id || !d.history?.length) return d
+          const last = d.history[d.history.length - 1]
+          return {
+            ...d,
+            columns: last.columns,
+            rows: last.rows,
+            history: d.history.slice(0, -1),
+            future: [...(d.future ?? []), { columns: d.columns, rows: d.rows, label: last.label }],
+          }
+        }),
+      }))
+      notify('Undid last dataset transform', 'info')
+    },
+    [notify]
+  )
+
+  const redoDataset = useCallback(
+    (id: string) => {
+      setState(prev => ({
+        ...prev,
+        datasets: prev.datasets.map(d => {
+          if (d.id !== id || !d.future?.length) return d
+          const next = d.future[d.future.length - 1]
+          return {
+            ...d,
+            columns: next.columns,
+            rows: next.rows,
+            future: d.future.slice(0, -1),
+            history: [...(d.history ?? []), { columns: d.columns, rows: d.rows, label: next.label }],
+          }
+        }),
+      }))
+      notify('Redid dataset transform', 'info')
+    },
+    [notify]
+  )
+
+  const saveChart = useCallback(
+    (input: Omit<ChartConfig, 'id' | 'createdAt'> & { id?: string }): ChartConfig => {
+      const chart: ChartConfig = {
+        ...input,
+        id: input.id ?? `chart-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        createdAt: new Date().toISOString(),
+      }
+      setState(prev => {
+        const exists = prev.charts.some(c => c.id === chart.id)
+        return {
+          ...prev,
+          charts: exists ? prev.charts.map(c => (c.id === chart.id ? chart : c)) : [chart, ...prev.charts],
+          activity: [
+            {
+              id: `act-${Date.now()}`,
+              action: exists ? 'Updated chart' : 'Saved chart',
+              detail: `${chart.title} (${chart.chartType})`,
+              timestamp: new Date().toISOString(),
+            },
+            ...prev.activity,
+          ].slice(0, 25),
+        }
+      })
+      notify(`Saved chart "${chart.title}"`, 'success')
+      return chart
+    },
+    [notify]
+  )
+
+  const deleteChart = useCallback(
+    (id: string) => {
+      setState(prev => ({
+        ...prev,
+        charts: prev.charts.filter(c => c.id !== id),
+        widgets: prev.widgets.filter(w => w.chartId !== id),
+      }))
+      notify('Chart deleted', 'info')
+    },
+    [notify]
+  )
+
+  const addWidget = useCallback(
+    (widget: Omit<DashboardWidget, 'id'>) => {
+      const id = `w-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+      setState(prev => {
+        const slot =
+          widget.layout.y >= 99
+            ? findNextGridSlot(prev.widgets, widget.layout.w, widget.layout.h)
+            : { x: widget.layout.x, y: widget.layout.y }
+        return {
+          ...prev,
+          layoutVersion: CURRENT_LAYOUT_VERSION,
+          widgets: [
+            ...prev.widgets,
+            { ...widget, id, layout: { ...widget.layout, i: id, x: slot.x, y: slot.y } },
+          ],
+        }
+      })
+      notify(`Pinned "${widget.title}" to Dashboard Workspace`, 'success')
+    },
+    [notify]
+  )
+
+  const removeWidget = useCallback((id: string) => {
+    setState(prev => ({
+      ...prev,
+      widgets: prev.widgets.filter(w => w.id !== id),
+    }))
+  }, [])
+
+  const updateWidgetLayouts = useCallback((layouts: GridLayoutItem[]) => {
+    setState(prev => ({
+      ...prev,
+      widgets: prev.widgets.map(w => {
+        const match = layouts.find(l => l.i === w.id)
+        return match ? { ...w, layout: { ...w.layout, x: match.x, y: match.y, w: match.w, h: match.h } } : w
+      }),
+    }))
+  }, [])
+
+  const autoGenerateDashboard = useCallback(
+    (datasetId: string) => {
+      setState(prev => {
+        const ds = prev.datasets.find(d => d.id === datasetId)
+        if (!ds) return prev
+
+        const numericCols = ds.columns.filter(c => ds.rows.some(r => typeof r[c] === 'number'))
+        const catCols = ds.columns.filter(c => !numericCols.includes(c))
+        const xPrimary = catCols[0] ?? ds.columns[0]
+        const xSecondary = catCols[1] ?? xPrimary
+        const yPrimary = numericCols[0] ?? ds.columns[0]
+        const ySecondary = numericCols[1] ?? yPrimary
+
+        const ts = Date.now()
+        const c1: ChartConfig = {
+          id: `chart-auto-${ts}-1`,
+          title: `${yPrimary} by ${xPrimary}`,
+          datasetId: ds.id,
+          chartType: /month|date|period/i.test(xPrimary) ? 'area' : 'bar',
+          xKey: xPrimary,
+          yKey: yPrimary,
+          aggregation: 'sum',
+          sortOrder: /month|date|period/i.test(xPrimary) ? 'none' : 'desc',
+          showGrid: true,
+          showLegend: false,
+          createdAt: new Date().toISOString(),
+        }
+        const c2: ChartConfig = {
+          id: `chart-auto-${ts}-2`,
+          title: `${ySecondary} Share by ${xSecondary}`,
+          datasetId: ds.id,
+          chartType: 'donut',
+          xKey: xSecondary,
+          yKey: ySecondary,
+          aggregation: 'sum',
+          sortOrder: 'desc',
+          topN: 6,
+          showGrid: false,
+          showLegend: true,
+          createdAt: new Date().toISOString(),
+        }
+
+        const kpiCols = numericCols.slice(0, 4)
+        const kpiWidth = kpiCols.length ? Math.floor(12 / kpiCols.length) : 3
+        const kpiWidgets: DashboardWidget[] = kpiCols.map((col, idx) => ({
+          id: `w-auto-kpi-${ts}-${idx}`,
+          kind: 'kpi',
+          title: `Total ${col.replace(/_/g, ' ')}`,
+          datasetId: ds.id,
+          kpiMetric: { column: col, aggregation: 'sum', subtitle: ds.name },
+          layout: {
+            i: `w-auto-kpi-${ts}-${idx}`,
+            x: idx * kpiWidth,
+            y: 0,
+            w: kpiWidth,
+            h: 2,
+            minW: 2,
+            minH: 2,
+          },
+        }))
+
+        const chartY = kpiWidgets.length ? 2 : 0
+        const chartWidgets: DashboardWidget[] = [
+          {
+            id: `w-auto-c1-${ts}`,
+            kind: 'chart',
+            title: c1.title,
+            chartId: c1.id,
+            layout: { i: `w-auto-c1-${ts}`, x: 0, y: chartY, w: 6, h: 4, minW: 4, minH: 3 },
+          },
+          {
+            id: `w-auto-c2-${ts}`,
+            kind: 'chart',
+            title: c2.title,
+            chartId: c2.id,
+            layout: { i: `w-auto-c2-${ts}`, x: 6, y: chartY, w: 6, h: 4, minW: 4, minH: 3 },
+          },
+        ]
+
+        return {
+          ...prev,
+          charts: [c1, c2, ...prev.charts.filter(c => !c.id.startsWith('chart-auto-'))],
+          widgets: [...kpiWidgets, ...chartWidgets],
+          layoutVersion: CURRENT_LAYOUT_VERSION,
+          activity: [
+            {
+              id: `act-${ts}`,
+              action: 'Auto-generated dashboard',
+              detail: `Created ${kpiWidgets.length} KPIs and 2 charts from ${ds.name}`,
+              timestamp: new Date().toISOString(),
+            },
+            ...prev.activity,
+          ].slice(0, 25),
+        }
+      })
+      notify('Auto-generated dashboard from active dataset', 'success')
+    },
+    [notify]
+  )
+
+  const resetDashboardWidgets = useCallback(() => {
+    setState(prev => ({
+      ...prev,
+      charts: prev.charts.some(c => c.id === 'chart-rev-month') ? prev.charts : [...SAMPLE_CHARTS, ...prev.charts],
+      widgets: SAMPLE_WIDGETS,
+      layoutVersion: CURRENT_LAYOUT_VERSION,
+    }))
+    notify('Restored default Dashboard Workspace', 'info')
+  }, [notify])
+
+  const addDocument = useCallback(
+    (doc: DocumentItem) => {
+      setState(prev => ({
+        ...prev,
+        documents: [doc, ...prev.documents],
+        activity: [
+          {
+            id: `act-${Date.now()}`,
+            action: 'Added document',
+            detail: `${doc.name} (${doc.chunks.length} indexed sections)`,
+            timestamp: new Date().toISOString(),
+          },
+          ...prev.activity,
+        ].slice(0, 25),
+      }))
+      notify(`Added "${doc.name}" to Document Library`, 'success')
+    },
+    [notify]
+  )
+
+  const removeDocument = useCallback(
+    (id: string) => {
+      setState(prev => ({
+        ...prev,
+        documents: prev.documents.filter(d => d.id !== id),
+      }))
+      notify('Document removed', 'info')
+    },
+    [notify]
+  )
+
+  const togglePinInsight = useCallback((id: string) => {
+    setState(prev => {
+      const exists = prev.pinnedInsightIds.includes(id)
+      return {
+        ...prev,
+        pinnedInsightIds: exists
+          ? prev.pinnedInsightIds.filter(x => x !== id)
+          : [...prev.pinnedInsightIds, id],
+      }
+    })
+  }, [])
+
+  const dismissInsight = useCallback((id: string) => {
+    setState(prev => ({
+      ...prev,
+      dismissedInsightIds: [...prev.dismissedInsightIds, id],
+    }))
+  }, [])
+
+  const restoreInsights = useCallback(() => {
+    setState(prev => ({ ...prev, dismissedInsightIds: [] }))
+    notify('Restored all dismissed insights', 'info')
+  }, [notify])
+
+  const saveReport = useCallback(
+    (report: ReportDraft) => {
+      setState(prev => {
+        const exists = prev.reports.some(r => r.id === report.id)
+        const updated = { ...report, updatedAt: new Date().toISOString() }
+        return {
+          ...prev,
+          reports: exists ? prev.reports.map(r => (r.id === report.id ? updated : r)) : [updated, ...prev.reports],
+        }
+      })
+      notify(`Saved report "${report.title}"`, 'success')
+    },
+    [notify]
+  )
+
+  const createReport = useCallback(
+    (title = 'Untitled Executive Report'): ReportDraft => {
+      const now = new Date().toISOString()
+      const draft: ReportDraft = {
+        id: `rep-${Date.now()}`,
+        title,
+        subtitle: 'Generated in Queryvance AI Workspace',
+        author: state.profile.name,
+        createdAt: now,
+        updatedAt: now,
+        sections: [
+          {
+            id: `sec-${Date.now()}-1`,
+            kind: 'summary',
+            title: 'Executive Summary',
+            body: 'Summarize key findings, dataset metrics, and strategic next steps here.',
+          },
+        ],
+      }
+      setState(prev => ({
+        ...prev,
+        reports: [draft, ...prev.reports],
+      }))
+      notify('Created new report draft', 'success')
+      return draft
+    },
+    [notify, state.profile.name]
+  )
+
+  const deleteReport = useCallback(
+    (id: string) => {
+      setState(prev => ({
+        ...prev,
+        reports: prev.reports.filter(r => r.id !== id),
+      }))
+      notify('Report deleted', 'info')
+    },
+    [notify]
+  )
+
+  const updateProfile = useCallback(
+    (patch: Partial<UserProfile>) => {
+      setState(prev => ({
+        ...prev,
+        profile: { ...prev.profile, ...patch },
+      }))
+      notify('Workspace settings updated', 'success')
+    },
+    [notify]
+  )
+
+  const resetDemoWorkspace = useCallback(() => {
+    storage.remove(STORAGE_KEY)
+    setState({
+      datasets: SAMPLE_DATASETS,
+      activeDatasetId: SAMPLE_DATASETS[0].id,
+      charts: SAMPLE_CHARTS,
+      widgets: SAMPLE_WIDGETS,
+      layoutVersion: CURRENT_LAYOUT_VERSION,
+      documents: SAMPLE_DOCUMENTS,
+      reports: SAMPLE_REPORTS,
+      reportVersion: CURRENT_REPORT_VERSION,
+      pinnedInsightIds: [],
+      dismissedInsightIds: [],
+      profile: DEFAULT_PROFILE,
+      activity: [
+        {
+          id: `act-${Date.now()}`,
+          action: 'Reset demo workspace',
+          detail: 'Restored default datasets, charts, widgets, documents, and reports.',
+          timestamp: new Date().toISOString(),
+        },
+      ],
+    })
+    notify('Demo workspace restored to defaults', 'success')
+  }, [notify])
+
+  const activeDataset = useMemo(
+    () => state.datasets.find(d => d.id === state.activeDatasetId) ?? state.datasets[0],
+    [state.datasets, state.activeDatasetId]
+  )
+
+  const insights = useMemo(() => {
+    const raw = generateInsights(state.datasets)
+    return raw
+      .filter(i => !state.dismissedInsightIds.includes(i.id))
+      .map(i => ({ ...i, pinned: state.pinnedInsightIds.includes(i.id) }))
+  }, [state.datasets, state.dismissedInsightIds, state.pinnedInsightIds])
+
+  const value: WorkspaceContextValue = {
+    ...state,
+    activeDataset,
+    insights,
+    toasts,
+    notify,
+    dismissToast,
+    setActiveDatasetId,
+    addDataset,
+    removeDataset,
+    applyDatasetTransform,
+    undoDataset,
+    redoDataset,
+    saveChart,
+    deleteChart,
+    addWidget,
+    removeWidget,
+    updateWidgetLayouts,
+    autoGenerateDashboard,
+    resetDashboardWidgets,
+    addDocument,
+    removeDocument,
+    togglePinInsight,
+    dismissInsight,
+    restoreInsights,
+    saveReport,
+    createReport,
+    deleteReport,
+    updateProfile,
+    logActivity,
+    resetDemoWorkspace,
+  }
+
+  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>
+}
+
+export function useWorkspace() {
+  const ctx = useContext(WorkspaceContext)
+  if (!ctx) throw new Error('useWorkspace must be used inside WorkspaceProvider')
+  return ctx
+}

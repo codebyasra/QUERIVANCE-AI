@@ -1,0 +1,151 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #F5F7FC;
+  --surface: #FFFFFF;
+  --elev: #ECF1FA;
+  --text: #0F172A;
+  --muted: #475569;
+  --primary: #4F46E5;
+  --accent: #06B6D4;
+  --on-primary: #FFFFFF;
+  --border: #DCE3EE;
+}
+
+.dark {
+  --bg: #070B14;
+  --surface: #0F172A;
+  --elev: #1E293B;
+  --text: #F8FAFC;
+  --muted: #94A3B8;
+  --primary: #818CF8;
+  --accent: #22D3EE;
+  --on-primary: #070B14;
+  --border: #263244;
+}
+
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Manrope', system-ui, sans-serif;
+  transition: background-color 0.25s, color 0.25s;
+}
+
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+/* Subtle custom scrollbars for both light and dark modes */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-line bg-surface shadow-[0_1px_3px_rgba(15,23,42,0.05),0_1px_2px_rgba(15,23,42,0.03)] dark:shadow-black/30;
+  }
+
+  .btn {
+    @apply inline-flex min-h-[40px] items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold tracking-tight transition-all duration-200 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:pointer-events-none disabled:opacity-50 sm:min-h-[38px];
+  }
+
+  .btn-primary {
+    @apply btn bg-gradient-to-r from-indigo-600 via-indigo-500 to-cyan-500 text-white shadow-sm hover:-translate-y-0.5 hover:shadow-md hover:brightness-110 active:translate-y-0 dark:from-indigo-500 dark:via-indigo-400 dark:to-cyan-400 dark:text-slate-950;
+  }
+
+  .btn-ghost {
+    @apply btn border border-line bg-surface text-ink hover:-translate-y-0.5 hover:border-brand hover:bg-elev hover:shadow-sm active:translate-y-0;
+  }
+
+  .btn-soft {
+    @apply btn bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25;
+  }
+
+  .input {
+    @apply min-h-[42px] w-full rounded-xl border border-line bg-surface px-3.5 py-2 text-sm text-ink placeholder:text-muted placeholder:opacity-75 outline-none transition focus:border-brand sm:min-h-[38px];
+  }
+}
+
+.trend {
+  stroke-dasharray: 1400;
+  stroke-dashoffset: 1400;
+  animation: draw 5s ease-out forwards;
+}
+
+@keyframes draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trend {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+}
+
+/* React Grid Layout visual polish */
+.react-grid-item.react-grid-placeholder {
+  background: var(--primary) !important;
+  opacity: 0.16 !important;
+  border-radius: 1rem !important;
+}
+
+.react-resizable-handle::after {
+  border-right-color: var(--muted) !important;
+  border-bottom-color: var(--muted) !important;
+}
+
+/* Clean print layout for Reports PDF export (forces light ink even if dark mode is active) */
+@media print {
+  :root,
+  .dark {
+    --bg: #ffffff !important;
+    --surface: #ffffff !important;
+    --elev: #f8fafc !important;
+    --text: #0f172a !important;
+    --muted: #475569 !important;
+    --border: #e2e8f0 !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+  main {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .print-report {
+    border: none !important;
+    box-shadow: none !important;
+  }
+}
