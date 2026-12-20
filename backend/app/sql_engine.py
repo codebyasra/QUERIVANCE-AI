@@ -189,11 +189,89 @@ def serialize_dataframe(df: pd.DataFrame) -> tuple[list[str], list[dict]]:
     return cols, records
 
 
+def _column_type_map(conn: duckdb.DuckDBPyConnection, table_name: str) -> dict[str, str]:
+    rows = conn.execute(f"DESCRIBE {quote_ident(table_name)}").fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _validated_column_type(type_name: str) -> str:
+    type_name = str(type_name).strip()
+    supported = re.fullmatch(
+        r"(?:BOOLEAN|BOOL|TINYINT|SMALLINT|INTEGER|INT|BIGINT|HUGEINT|"
+        r"UTINYINT|USMALLINT|UINTEGER|UBIGINT|FLOAT|REAL|DOUBLE|"
+        r"DECIMAL(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?|"
+        r"NUMERIC(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?|"
+        r"VARCHAR|STRING|TEXT|DATE|TIME(?:\(\s*\d+\s*\))?|"
+        r"TIMESTAMP(?:\(\s*\d+\s*\))?(?:\s+(?:WITH|WITHOUT)\s+TIME\s+ZONE)?|"
+        r"TIMESTAMPTZ|UUID|JSON|BLOB|INTERVAL)",
+        type_name,
+        flags=re.IGNORECASE,
+    )
+    if not supported:
+        raise ValueError(f"Unsupported persisted SQL column type: {type_name}")
+    return type_name
+
+
+def _create_table_from_dataframe(
+    conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    dataframe: pd.DataFrame,
+    column_types: dict[str, str] | None,
+    source_name: str,
+) -> None:
+    conn.register(source_name, dataframe)
+    try:
+        if column_types:
+            if set(column_types) != set(dataframe.columns):
+                raise ValueError("Persisted SQL column types do not match table columns.")
+            definitions = ", ".join(
+                f"{quote_ident(column)} {_validated_column_type(column_types[column])}"
+                for column in dataframe.columns
+            )
+            conn.execute(f"CREATE TABLE {quote_ident(table_name)} ({definitions})")
+            conn.execute(
+                f"INSERT INTO {quote_ident(table_name)} "
+                f"SELECT * FROM {quote_ident(source_name)}"
+            )
+        else:
+            conn.execute(
+                f"CREATE TABLE {quote_ident(table_name)} AS "
+                f"SELECT * FROM {quote_ident(source_name)}"
+            )
+    finally:
+        conn.unregister(source_name)
+
+
 def _list_tables(conn: duckdb.DuckDBPyConnection) -> set[str]:
     rows = conn.execute(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
     ).fetchall()
     return {str(r[0]) for r in rows}
+
+
+def _statement_target_table(statement: str) -> str | None:
+    statement = re.sub(
+        r"^\s*(?:(?:--[^\n]*(?:\n|$))|(?:/\*.*?\*/)\s*)*",
+        "",
+        statement,
+        flags=re.DOTALL,
+    )
+    identifier = r'(?:"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*)'
+    match = re.match(
+        rf"^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|ALTER\s+TABLE|"
+        rf"TRUNCATE(?:\s+TABLE)?|CREATE\s+(?:OR\s+REPLACE\s+)?TABLE)\s+"
+        rf"(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?P<target>{identifier}(?:\.{identifier})*)",
+        statement,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    parts = re.findall(r'"((?:""|[^"])*)"|([A-Za-z_][A-Za-z0-9_$]*)', match.group("target"))
+    if not parts:
+        return None
+    quoted, unquoted = parts[-1]
+    return quoted.replace('""', '"') if quoted else unquoted
 
 
 def _describe_table(conn: duckdb.DuckDBPyConnection, table_name: str) -> list[dict]:
@@ -208,6 +286,7 @@ def execute_sql_engine(
     columns: list[str] | None = None,
     dataset_name: str = "dataset",
     tables: dict[str, dict] | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute one or more validated SQL statements inside an isolated in-memory DuckDB instance."""
     started = time.perf_counter()
@@ -222,9 +301,7 @@ def execute_sql_engine(
         active_df = prepare_dataframe(columns, rows)
 
         # Always register primary mutable table as "dataset"
-        conn.register("__src_dataset", active_df)
-        conn.execute("CREATE TABLE dataset AS SELECT * FROM __src_dataset")
-        conn.unregister("__src_dataset")
+        _create_table_from_dataframe(conn, "dataset", active_df, column_types, "__src_dataset")
 
         initial_tables = {"dataset"}
         alias_map: dict[str, str] = {"dataset": dataset_name}
@@ -232,9 +309,13 @@ def execute_sql_engine(
         # Register secondary workspace tables (and an alias copy of active table under its sanitized name)
         registered_names: set[str] = {"dataset"}
         if active_alias.lower() != "dataset":
-            conn.register("__src_active_alias", active_df)
-            conn.execute(f"CREATE TABLE {quote_ident(active_alias)} AS SELECT * FROM __src_active_alias")
-            conn.unregister("__src_active_alias")
+            _create_table_from_dataframe(
+                conn,
+                active_alias,
+                active_df,
+                column_types,
+                "__src_active_alias",
+            )
             registered_names.add(active_alias.lower())
             initial_tables.add(active_alias)
             alias_map[active_alias] = dataset_name
@@ -249,9 +330,13 @@ def execute_sql_engine(
                 t_rows = tdata.get("rows") or []
                 tdf = prepare_dataframe(t_cols, t_rows)
                 src_name = f"__src_{len(registered_names)}"
-                conn.register(src_name, tdf)
-                conn.execute(f"CREATE TABLE {quote_ident(tname)} AS SELECT * FROM {src_name}")
-                conn.unregister(src_name)
+                _create_table_from_dataframe(
+                    conn,
+                    tname,
+                    tdf,
+                    tdata.get("column_types"),
+                    src_name,
+                )
                 registered_names.add(tname.lower())
                 initial_tables.add(tname)
                 alias_map[tname] = raw_name
@@ -259,6 +344,7 @@ def execute_sql_engine(
         before_cols, before_rows = serialize_dataframe(
             conn.execute("SELECT * FROM dataset").fetchdf()
         )
+        before_types = _column_type_map(conn, "dataset")
         before_count = len(before_rows)
 
         last_result_df: pd.DataFrame | None = None
@@ -269,15 +355,26 @@ def execute_sql_engine(
 
         # Track whether statements explicitly targeted active_alias instead of "dataset"
         targeted_alias = False
+        targeted_existing_tables: set[str] = set()
         for stmt in statements:
             masked = strip_sql_comments_and_literals(stmt)
             first = re.match(r"^\s*([A-Za-z_]+)", masked).group(1).lower()
+            target_table = _statement_target_table(stmt)
+            if target_table:
+                matching_initial_table = next(
+                    (name for name in initial_tables if name.lower() == target_table.lower()),
+                    None,
+                )
+                if matching_initial_table:
+                    targeted_existing_tables.add(matching_initial_table)
 
-            if active_alias.lower() != "dataset" and re.search(
-                rf"\b{re.escape(active_alias)}\b", stmt, re.IGNORECASE
-            ) and not re.search(r"\bdataset\b", masked, re.IGNORECASE):
-                if first in {"alter", "insert", "update", "delete", "truncate"}:
-                    targeted_alias = True
+            if (
+                active_alias.lower() != "dataset"
+                and target_table
+                and target_table.lower() == active_alias.lower()
+                and first in {"alter", "insert", "update", "delete", "truncate", "merge", "create"}
+            ):
+                targeted_alias = True
 
             res = execute_with_timeout(conn, stmt)
             if first in {"select", "with", "describe", "show", "explain", "pivot", "unpivot"}:
@@ -323,7 +420,8 @@ def execute_sql_engine(
         if not active_dropped:
             after_df = conn.execute("SELECT * FROM dataset").fetchdf()
             after_cols, after_rows = serialize_dataframe(after_df)
-            schema_changed = after_cols != before_cols
+            after_types = _column_type_map(conn, "dataset")
+            schema_changed = after_cols != before_cols or after_types != before_types
             replace_dataset = any(
                 re.search(r"^\s*create\s+or\s+replace\s+table\s+(?:dataset|\"dataset\")\b", stmt, re.I)
                 for stmt in statements
@@ -337,6 +435,7 @@ def execute_sql_engine(
         else:
             data_changed = True
             affected_rows = before_count
+            after_types = {}
 
         added_columns = [c for c in after_cols if c not in before_cols]
         removed_columns = [c for c in before_cols if c not in after_cols]
@@ -353,6 +452,21 @@ def execute_sql_engine(
             derived_tables.append({
                 "name": tname,
                 "columns": t_cols,
+                "column_types": _column_type_map(conn, tname),
+                "rows": t_recs,
+                "row_count": len(t_recs),
+            })
+
+        updated_tables: list[dict] = []
+        for tname in sorted(targeted_existing_tables):
+            if tname not in current_tables or tname in {"dataset", active_alias}:
+                continue
+            t_df = conn.execute(f"SELECT * FROM {quote_ident(tname)}").fetchdf()
+            t_cols, t_recs = serialize_dataframe(t_df)
+            updated_tables.append({
+                "name": alias_map.get(tname, tname),
+                "columns": t_cols,
+                "column_types": _column_type_map(conn, tname),
                 "rows": t_recs,
                 "row_count": len(t_recs),
             })
@@ -366,11 +480,19 @@ def execute_sql_engine(
         if "dataset" in (initial_tables - current_tables) and active_alias != "dataset":
             dropped_tables = [d for d in dropped_tables if d != dataset_name] + [dataset_name]
 
+        workspace_table_changes = bool(derived_tables or updated_tables or dropped_tables)
+        if mutating and affected_rows == 0 and (derived_tables or updated_tables):
+            affected_rows = max(
+                (table["row_count"] for table in derived_tables + updated_tables),
+                default=0,
+            )
+
         if last_was_query and last_result_df is not None:
             out_cols, out_rows = serialize_dataframe(last_result_df)
-        elif derived_tables and not data_changed:
-            out_cols = derived_tables[-1]["columns"]
-            out_rows = derived_tables[-1]["rows"][:100]
+        elif (derived_tables or updated_tables) and not data_changed:
+            result_table = (updated_tables or derived_tables)[-1]
+            out_cols = result_table["columns"]
+            out_rows = result_table["rows"][:100]
         else:
             out_cols = after_cols
             out_rows = after_rows[:100]
@@ -385,17 +507,18 @@ def execute_sql_engine(
             "rows": out_rows,
             "row_count": len(last_result_df) if (last_was_query and last_result_df is not None) else len(out_rows),
             "execution_time_ms": elapsed_ms,
-            "mutated": bool(mutating and data_changed and not active_dropped),
+            "mutated": bool(mutating and (data_changed or workspace_table_changes)),
             "destructive": destructive,
             "affected_rows": affected_rows if mutating else len(out_rows),
             "added_columns": added_columns,
             "removed_columns": removed_columns,
             "updated_dataset": (
-                {"columns": after_cols, "rows": after_rows}
+                {"columns": after_cols, "column_types": after_types, "rows": after_rows}
                 if (mutating and data_changed and not active_dropped)
                 else None
             ),
             "derived_tables": derived_tables,
+            "updated_tables": updated_tables,
             "dropped_tables": dropped_tables,
             "created_views": created_views,
             "created_indexes": created_indexes,

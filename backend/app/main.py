@@ -9,8 +9,9 @@ import io
 import uuid
 from datetime import datetime, timezone
 from app.analytics import analyze_dataset, execute_sql, run_analyst_operation, run_query
+from app.nl_planner import plan_natural_language
 from app.sql_engine import serialize_dataframe
-from app.sql_security import classify_sql_statements, sanitize_sql_error
+from app.sql_security import classify_sql_statements, sanitize_sql_error, validate_sql_statements
 from app.workspace_sessions import (
     apply_sandbox,
     create_session,
@@ -143,14 +144,15 @@ class WorkspaceStateRequest(BaseModel):
     state: dict
 
 
-class NaturalLanguageSQLRequest(BaseModel):
-    instruction: str
-    session_id: str | None = None
-    tables: dict[str, dict] | None = None
-
-
 class SQLClassifyRequest(BaseModel):
     sql: str
+
+
+class SQLConversionRequest(BaseModel):
+    instruction: str
+    columns: list[str] = []
+    rows: list[dict] = []
+    tables: dict[str, dict] | None = None
 
 
 class ProjectCreateRequest(BaseModel):
@@ -348,118 +350,40 @@ def classify_sql(request: SQLClassifyRequest):
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
-@app.post("/api/sql/natural-language")
-def natural_language_sql(
-    request: NaturalLanguageSQLRequest,
-    x_workspace_owner_token: str | None = Header(default=None, alias="X-Workspace-Owner-Token"),
-):
-    import json
-    import os
-    import urllib.request
-    import urllib.error
-
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail="Claude natural-language SQL is not configured. Set ANTHROPIC_API_KEY.",
-        )
-
-    tables = request.tables or {}
-    if request.session_id:
-        if not x_workspace_owner_token:
-            raise HTTPException(status_code=403, detail="Workspace owner token is required.")
-        try:
-            session = get_session(request.session_id, x_workspace_owner_token)
-            tables = {
-                ds["name"]: {"columns": ds["columns"], "rows": ds["rows"][:5]}
-                for ds in session["sandbox"]
-            }
-        except PermissionError as error:
-            raise HTTPException(status_code=403, detail=str(error))
-
+@app.post("/api/sql/convert")
+def convert_natural_language_sql(request: SQLConversionRequest):
     if not request.instruction.strip():
-        raise HTTPException(status_code=400, detail="A natural-language instruction is required.")
-
-    schema_lines = []
-    for table_name, table in tables.items():
-        columns = table.get("columns") or []
-        schema_lines.append(f"- {table_name}: " + ", ".join(str(c) for c in columns))
-
-    prompt = (
-        "You are a DuckDB SQL generator. Generate exactly one safe executable DuckDB SQL statement "
-        "for the user's instruction. Use only the tables and columns below. Do not inspect or invent "
-        "data values, do not fabricate query results, and do not use external files or extensions. "
-        "Return SQL only, without markdown or explanations.\n\n"
-        "Available tables and columns:\n"
-        + ("\n".join(schema_lines) if schema_lines else "- No tables available")
-        + "\n\nInstruction:\n"
-        + request.instruction
-    )
-
-    payload = json.dumps({
-        "model": os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest"),
-        "max_tokens": 800,
-        "temperature": 0,
-        "messages": [{"role": "user", "content": prompt}],
-    }).encode("utf-8")
-    http_request = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": os.getenv("ANTHROPIC_VERSION", "2023-06-01"),
-        },
-        method="POST",
-    )
+        raise HTTPException(status_code=400, detail="Enter an instruction to convert.")
     try:
-        with urllib.request.urlopen(http_request, timeout=30) as response:
-            anthropic_response = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        body = error.read().decode("utf-8", errors="replace")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Claude request failed ({error.code}).",
+        plan = plan_natural_language(
+            instruction=request.instruction,
+            columns=request.columns,
+            rows=request.rows,
+            tables=request.tables,
         )
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=f"Claude request failed: {sanitize_sql_error(error)}")
-
-    content = anthropic_response.get("content") or []
-    generated = "".join(
-        block.get("text", "")
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-    ).strip()
-    generated = generated.strip()
-    if generated.startswith("```"):
-        generated = generated.split("\n", 1)[-1].strip()
-        if generated.endswith("```"):
-            generated = generated[:-3].strip()
-
-    try:
-        statements = classify_sql_statements(generated)
-    except Exception as error:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Claude generated SQL was rejected: {sanitize_sql_error(error)}",
-        )
-
-    return {
-        "status": "success",
-        "sql": generated,
-        "statements": [
-            {
-                "text": info.text,
-                "kind": info.kind,
-                "read_only": info.read_only,
-                "mutating": info.mutating,
-                "destructive": info.destructive,
-                "requires_confirmation": info.requires_confirmation,
+        if plan.status != "ok":
+            return {
+                "status": plan.status,
+                "operation": plan.operation,
+                "sql": "",
+                "explanation": plan.explanation,
+                "error": plan.error,
+                "available_columns": plan.available_columns,
+                "clarification_options": plan.clarification_options,
             }
-            for info in statements
-        ],
-    }
+
+        statements = validate_sql_statements(plan.sql)
+        classifications = classify_sql_statements("; ".join(statements))
+        return {
+            "status": "success",
+            "operation": plan.operation,
+            "sql": "; ".join(statements),
+            "explanation": plan.explanation,
+            "mutating": plan.mutating or any(item.mutating for item in classifications),
+            "destructive": plan.destructive or any(item.destructive for item in classifications),
+        }
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
 @app.post("/api/workspaces")
@@ -754,6 +678,7 @@ def run_data_analyst(request: AnalystRequest):
             sql_override=request.sql_override,
             confirmed=request.confirmed,
             mismatch_strategy=request.mismatch_strategy,
+            analysis_only=True,
         )
     except Exception as error:
         raise HTTPException(

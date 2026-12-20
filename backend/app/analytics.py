@@ -6,7 +6,7 @@ import pandas as pd
 
 from app.nl_planner import plan_natural_language
 from app.sql_engine import execute_read_only_sql, execute_sql_engine
-from app.sql_security import is_destructive_sql, validate_sql_statements
+from app.sql_security import is_destructive_sql, validate_read_only_sql, validate_sql_statements
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +558,7 @@ def run_analyst_operation(
     sql_override: str | None = None,
     confirmed: bool = False,
     mismatch_strategy: str | None = None,
+    analysis_only: bool = False,
 ) -> dict:
     """Full NL-to-SQL & DuckDB execution pipeline for the Data Analyst module."""
     effective_cols = list(columns or (list(rows[0].keys()) if rows else []))
@@ -633,6 +634,20 @@ def run_analyst_operation(
         destructive = plan.destructive or is_destructive_sql(stmts)
         operation = plan.operation
         explanation = plan.explanation
+
+    if analysis_only:
+        try:
+            stmts = validate_read_only_sql(sql_to_run)
+            sql_to_run = "; ".join(stmts)
+        except ValueError:
+            return {
+                "status": "error",
+                "operation": operation,
+                "sql": "",
+                "explanation": "Data Analyst supports read-only analysis. Use SQL Workspace for data changes.",
+                "error": "Data Analyst supports read-only analysis. Use SQL Workspace for data changes.",
+                "available_columns": effective_cols,
+            }
 
     # 2. Confirmation gate for destructive operations
     if destructive and not confirmed:

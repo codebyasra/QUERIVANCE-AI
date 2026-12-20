@@ -1,4 +1,3 @@
-import os
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -198,16 +197,6 @@ def test_acceptance():
     undone = client.post(f"/api/workspaces/{sid}/undo", headers=headers)
     assert undone.status_code == 200
     assert len(undone.json()["working"][0]["rows"]) == original_count
-
-    claude = client.post(
-        "/api/sql/natural-language",
-        json={"instruction": "Show all active customers", "session_id": sid},
-        headers=headers,
-    )
-    if os.getenv("ANTHROPIC_API_KEY"):
-        assert claude.status_code in (200, 502, 422)
-    else:
-        assert claude.status_code == 503
 
     cross = client.post("/api/workspaces", json={"datasets": [customers]})
     cross_sid = cross.json()["session_id"]

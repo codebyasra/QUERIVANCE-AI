@@ -1,17 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { EditorState } from '@codemirror/state'
-import { EditorView, keymap } from '@codemirror/view'
+import { EditorView, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view'
 import { sql } from '@codemirror/lang-sql'
 import { defaultKeymap, indentWithTab } from '@codemirror/commands'
 import * as XLSX from 'xlsx'
 import {
   AlertTriangle,
-  Bot,
   Database,
   Download,
   Play,
   RotateCcw,
   Save,
+  Sparkles,
   Trash2,
   Undo2,
   X,
@@ -19,7 +19,7 @@ import {
 import { useWorkspace } from '../../context/WorkspaceContext'
 import {
   classifySQL,
-  generateNaturalLanguageSQL,
+  convertNaturalLanguageToSQL,
   getPersistentWorkspaceState,
   queryWorkspaceSandbox,
   savePersistentWorkspaceState,
@@ -58,8 +58,6 @@ export default function SQLWorkspace() {
   const [sqlText, setSqlText] = useState(
     activeDataset ? `SELECT * FROM dataset LIMIT 25` : `SELECT 1 AS example`
   )
-  const [instruction, setInstruction] = useState('')
-  const [generatedSql, setGeneratedSql] = useState('')
   const [activeLayer, setActiveLayer] = useState<'original' | 'working' | 'sandbox'>('sandbox')
   const [selectedTableId, setSelectedTableId] = useState(activeDataset?.id ?? '')
   const [result, setResult] = useState<{
@@ -68,6 +66,8 @@ export default function SQLWorkspace() {
   } | null>(null)
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
+  const [naturalLanguageInstruction, setNaturalLanguageInstruction] = useState('')
+  const [converting, setConverting] = useState(false)
   const [pendingConfirm, setPendingConfirm] = useState<{
     sql: string
     affectedRows?: number
@@ -115,7 +115,16 @@ export default function SQLWorkspace() {
       doc: sqlText,
       extensions: [
         sql(),
+        lineNumbers(),
+        highlightActiveLine(),
         EditorView.lineWrapping,
+        EditorView.theme({
+          '&': { minHeight: '360px', fontSize: '13px' },
+          '.cm-scroller': {
+            overflow: 'auto',
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+          },
+        }),
         keymap.of([...defaultKeymap, indentWithTab]),
         EditorView.updateListener.of(update => {
           if (update.docChanged) setSqlText(update.state.doc.toString())
@@ -162,6 +171,42 @@ export default function SQLWorkspace() {
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: text },
     })
+  }
+
+  const convertInstruction = async () => {
+    if (!selectedTable) {
+      setError('Select a Sandbox table before generating SQL.')
+      return
+    }
+    if (!naturalLanguageInstruction.trim()) {
+      setError('Enter an instruction to convert to SQL.')
+      return
+    }
+
+    setError('')
+    setStatus('')
+    setConverting(true)
+    try {
+      const tables = Object.fromEntries(
+        layerDatasets.map(table => [table.name, { columns: table.columns, rows: table.rows }])
+      )
+      const converted = await convertNaturalLanguageToSQL({
+        instruction: naturalLanguageInstruction.trim(),
+        columns: selectedTable.columns,
+        rows: selectedTable.rows,
+        tables,
+      })
+      if (converted.status !== 'success' || !converted.sql) {
+        setError(converted.error || converted.explanation || 'Could not generate SQL for that instruction.')
+        return
+      }
+      replaceEditorText(converted.sql)
+      setStatus(`${converted.explanation} Review the SQL before running it.`)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setConverting(false)
+    }
   }
 
   const getSelectionOrDocument = () => {
@@ -229,34 +274,6 @@ export default function SQLWorkspace() {
   const sessionOwnerToken = () =>
     sessionStorage.getItem('qv_sql_session_token') ?? ''
 
-  const generateSql = async () => {
-    if (!instruction.trim()) {
-      setError('Enter an instruction for Claude.')
-      return
-    }
-    if (!serverSession) {
-      setError('Workspace session is not ready.')
-      return
-    }
-    setError('')
-    setStatus('Generating SQL...')
-    try {
-      const response = await generateNaturalLanguageSQL(
-        instruction,
-        undefined,
-        serverSession.session_id,
-        sessionOwnerToken()
-      )
-      setGeneratedSql(response.sql)
-      replaceEditorText(response.sql)
-      setStatus('Generated SQL ready for review')
-    } catch (caught) {
-      setGeneratedSql('')
-      setError(caught instanceof Error ? caught.message : String(caught))
-      setStatus('SQL generation failed')
-    }
-  }
-
   const saveQuery = async () => {
     const text = getSelectionOrDocument()
     if (!text) {
@@ -319,7 +336,6 @@ export default function SQLWorkspace() {
   const clearQuery = () => {
     replaceEditorText('')
     setResult(null)
-    setGeneratedSql('')
     setError('')
     setStatus('Editor cleared')
   }
@@ -333,7 +349,7 @@ export default function SQLWorkspace() {
           <p className="text-xs font-bold uppercase tracking-widest text-brand">Sandbox SQL</p>
           <h1 className="mt-1 text-2xl font-black text-ink">SQL Workspace</h1>
           <p className="mt-1 text-sm text-muted">
-            Execute DuckDB SQL safely in the workspace sandbox.
+            Develop queries, inspect results, and manage changes in the isolated workspace sandbox.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -399,6 +415,38 @@ export default function SQLWorkspace() {
 
         <section className="space-y-4">
           <div className="card p-4">
+            <label htmlFor="sql-natural-language" className="text-sm font-bold">
+              Natural Language to SQL
+            </label>
+            <p className="mt-1 text-xs text-muted">
+              Describe the query or transformation. Try "Remove duplicate rows", "Trim whitespace", or "Fill missing values in a column with mean". Generated SQL is placed in the editor for review and is not run automatically.
+            </p>
+            <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+              <input
+                id="sql-natural-language"
+                value={naturalLanguageInstruction}
+                onChange={event => setNaturalLanguageInstruction(event.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                    event.preventDefault()
+                    void convertInstruction()
+                  }
+                }}
+                placeholder="e.g. Count rows by region and sort from highest to lowest"
+                className="min-w-0 flex-1 rounded-lg border border-line bg-bg px-3 py-2 text-sm text-ink"
+              />
+              <button
+                type="button"
+                className="btn-primary py-2 text-xs"
+                disabled={converting || !selectedTable}
+                onClick={() => void convertInstruction()}
+              >
+                <Sparkles size={14} /> {converting ? 'Generating...' : 'Generate SQL'}
+              </button>
+            </div>
+          </div>
+
+          <div className="card p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-bold uppercase tracking-wider text-muted">SQL Editor</div>
               <div className="flex flex-wrap gap-2">
@@ -416,32 +464,7 @@ export default function SQLWorkspace() {
                 </button>
               </div>
             </div>
-            <div ref={editorHost} className="mt-3 min-h-[180px] overflow-hidden rounded-xl border border-line bg-bg" />
-          </div>
-
-          <div className="card p-4">
-            <div className="flex items-center gap-2 font-bold">
-              <Bot size={17} /> AI SQL Assistant
-            </div>
-            <textarea
-              value={instruction}
-              onChange={event => setInstruction(event.target.value)}
-              className="input mt-3 min-h-[70px]"
-              placeholder="Example: Find customers who never placed an order"
-            />
-            <div className="mt-2 flex justify-end">
-              <button type="button" className="btn-primary text-xs" onClick={() => void generateSql()}>
-                Generate SQL
-              </button>
-            </div>
-            {generatedSql && (
-              <div className="mt-3">
-                <p className="mb-1 text-xs font-bold text-muted">Generated SQL preview</p>
-                <code className="block whitespace-pre-wrap rounded-lg border border-line bg-bg p-3 text-xs text-brand">
-                  {generatedSql}
-                </code>
-              </div>
-            )}
+            <div ref={editorHost} className="mt-3 overflow-hidden rounded-xl border border-line bg-bg" />
           </div>
 
           {pendingConfirm && (

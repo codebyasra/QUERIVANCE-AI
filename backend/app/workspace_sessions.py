@@ -291,6 +291,7 @@ def run_sandbox_sql(
             table_name = table_name.rsplit(".", 1)[0]
         tables_payload[table_name] = {
             "columns": ds["columns"],
+            "column_types": ds.get("column_types"),
             "rows": ds["rows"],
         }
 
@@ -307,6 +308,7 @@ def run_sandbox_sql(
                 dataset_name=active["name"],
                 tables=tables_payload,
                 sql=sql,
+                column_types=active.get("column_types"),
             )
             affected_rows = int(preview.get("affected_rows") or 0)
         except Exception as error:
@@ -337,12 +339,14 @@ def run_sandbox_sql(
             dataset_name=active["name"],
             tables=tables_payload,
             sql=sql,
+            column_types=active.get("column_types"),
         )
     except Exception as error:
         raise ValueError(f"DuckDB execution error: {sanitize_sql_error(error)}")
 
     if result.get("updated_dataset"):
         active["columns"] = result["updated_dataset"]["columns"]
+        active["column_types"] = result["updated_dataset"]["column_types"]
         active["rows"] = result["updated_dataset"]["rows"]
 
     for derived in result.get("derived_tables", []):
@@ -355,6 +359,7 @@ def run_sandbox_sql(
             "id": existing["id"] if existing else f"ds-{uuid.uuid4()}",
             "name": derived_name,
             "columns": derived["columns"],
+            "column_types": derived["column_types"],
             "rows": derived["rows"],
             "uploadedAt": utc_now(),
             "isSample": False,
@@ -363,6 +368,21 @@ def run_sandbox_sql(
             sandbox[sandbox.index(existing)] = ds
         else:
             sandbox.append(ds)
+
+    for updated in result.get("updated_tables", []):
+        updated_name = updated["name"]
+        existing = next(
+            (
+                ds for ds in sandbox
+                if _sanitize_table_name(ds["name"].rsplit(".", 1)[0]).lower()
+                == updated_name.lower()
+            ),
+            None,
+        )
+        if existing:
+            existing["columns"] = updated["columns"]
+            existing["column_types"] = updated["column_types"]
+            existing["rows"] = updated["rows"]
 
     for dropped in result.get("dropped_tables", []):
         for ds in list(sandbox):

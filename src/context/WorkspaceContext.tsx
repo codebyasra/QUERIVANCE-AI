@@ -201,6 +201,7 @@ const toWorkspaceDataset = (dataset: Dataset): WorkspaceDataset => ({
   id: dataset.id,
   name: dataset.name,
   columns: dataset.columns,
+  column_types: dataset.columnTypes,
   rows: dataset.rows,
   uploadedAt: dataset.uploadedAt,
   isSample: dataset.isSample,
@@ -213,6 +214,7 @@ const fromWorkspaceDataset = (dataset: WorkspaceDataset): Dataset => ({
   id: dataset.id,
   name: dataset.name,
   columns: dataset.columns,
+  columnTypes: dataset.column_types,
   rows: dataset.rows,
   uploadedAt: dataset.uploadedAt ?? new Date().toISOString(),
   isSample: dataset.isSample,
@@ -456,10 +458,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (storedDatasets.length) replaceDatasetsFromServer(storedDatasets)
       setPersistentStorageReady(true)
 
+      const existingSessionId = sessionStorage.getItem(SESSION_ID_KEY)
+      const existingSessionToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
       const session = await ensureServerSession()
       if (cancelled || !session) return
       const credentials = sessionRef.current
       if (!credentials) return
+      const restoredExistingSession =
+        Boolean(existingSessionToken) && existingSessionId === session.session_id
 
       const source = storedDatasets.length
         ? storedDatasets
@@ -469,7 +475,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
       try {
         if (!storedDatasets.length) await syncStoredDatasets(source)
-        const synchronized = storedDatasets.length
+        const synchronized = storedDatasets.length && !restoredExistingSession
           ? await syncWorkspaceDatasets(credentials.id, credentials.token, source)
           : session
         setServerSession(synchronized)

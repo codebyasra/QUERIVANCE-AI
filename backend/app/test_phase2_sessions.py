@@ -28,7 +28,7 @@ def test_phase2_workspace_sessions():
         "/api/workspaces",
         json={"datasets": [customers, orders]},
     )
-    assert created.status_code == 200
+    assert created.status_code == 200, created.text
     session = created.json()
     session_id = session["session_id"]
     owner_token = session["owner_token"]
@@ -73,6 +73,39 @@ def test_phase2_workspace_sessions():
     )
     assert created_table.status_code == 200
     assert any(ds["name"] == "profitable" for ds in created_table.json()["sandbox"])
+
+    altered_table = client.post(
+        f"/api/workspaces/{session_id}/sandbox/query",
+        headers=headers,
+        json={
+            "sql": "ALTER TABLE profitable ADD COLUMN notes VARCHAR",
+            "dataset_id": "customers",
+        },
+    )
+    assert altered_table.status_code == 200
+    assert altered_table.json()["mutated"] is True
+    assert altered_table.json()["affected_rows"] == 1
+    assert altered_table.json()["columns"] == ["id", "name", "notes"]
+    profitable = next(ds for ds in altered_table.json()["sandbox"] if ds["name"] == "profitable")
+    assert "notes" in profitable["columns"]
+
+    updated_table = client.post(
+        f"/api/workspaces/{session_id}/sandbox/query",
+        headers=headers,
+        json={
+            "sql": "UPDATE profitable SET notes = 'retained'",
+            "dataset_id": "customers",
+            "confirmed": True,
+        },
+    )
+    assert updated_table.status_code == 200, updated_table.text
+    profitable = next(ds for ds in updated_table.json()["sandbox"] if ds["name"] == "profitable")
+    assert profitable["rows"][0]["notes"] == "retained"
+    restored_state = client.get(f"/api/workspaces/{session_id}", headers=headers)
+    restored_profitable = next(
+        ds for ds in restored_state.json()["sandbox"] if ds["name"] == "profitable"
+    )
+    assert restored_profitable["rows"][0]["notes"] == "retained"
 
     delete_preview = client.post(
         f"/api/workspaces/{session_id}/sandbox/query",

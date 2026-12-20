@@ -20,5 +20,3 @@ services:
         value: 3.12.8
       - key: FRONTEND_ORIGINS
         sync: false
-      - key: ANTHROPIC_API_KEY
-        sync: false

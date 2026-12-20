@@ -31,7 +31,7 @@ export function ChartRenderer({
   dataset: Dataset | undefined
   height?: number | string
 }) {
-  const data = aggregateChartData(dataset, config)
+  const data = config.data ?? aggregateChartData(dataset, config)
 
   if (!dataset || !data.length) {
     return (

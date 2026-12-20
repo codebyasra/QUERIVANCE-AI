@@ -24,6 +24,7 @@ export interface Dataset {
   id: string
   name: string
   columns: string[]
+  columnTypes?: Record<string, string>
   rows: Row[]
   sheetNames?: string[]
   activeSheet?: string
@@ -45,6 +46,7 @@ export interface ChartConfig {
   xKey: string
   yKey: string
   aggregation: AggregationType
+  data?: { name: string; value: number; x?: number; y?: number }[]
   topN?: number
   sortOrder?: 'desc' | 'asc' | 'none'
   showGrid?: boolean
@@ -169,7 +171,6 @@ export interface OperationHistoryEntry {
   id: string
   instruction: string
   operation: string
-  sql: string
   explanation: string
   timestamp: string
   affectedRows: number

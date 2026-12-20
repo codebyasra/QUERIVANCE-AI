@@ -1,6 +1,4 @@
 from fastapi.testclient import TestClient
-import os
-from unittest.mock import patch
 
 from app.main import app
 from app.sql_security import classify_sql_statements
@@ -37,45 +35,60 @@ def test_phase3_sql_operations():
     kinds = [item["kind"] for item in classified_mutation.json()["statements"]]
     assert kinds == ["INSERT", "SELECT"]
 
-    natural_language = client.post(
-        "/api/sql/natural-language",
+    converted_read = client.post(
+        "/api/sql/convert",
         json={
-            "instruction": "Show all rows",
-            "tables": {
-                "dataset": {"columns": ["id", "name"], "rows": [{"id": 1, "name": "Asha"}]}
-            },
+            "instruction": "List all rows where salary is greater than 50000",
+            "columns": ["id", "name", "salary"],
+            "rows": rows,
+            "tables": {"employees": {"columns": ["id", "name", "salary"], "rows": rows}},
         },
     )
-    if os.getenv("ANTHROPIC_API_KEY"):
-        assert natural_language.status_code in (200, 502, 422)
-    else:
-        assert natural_language.status_code == 503
+    assert converted_read.status_code == 200
+    assert converted_read.json()["status"] == "success"
+    assert converted_read.json()["sql"].upper().startswith("SELECT")
 
-    fake_anthropic = {
-        "content": [{"type": "text", "text": "SELECT * FROM dataset LIMIT 10"}]
-    }
-    response_context = type(
-        "ResponseContext",
-        (),
-        {
-            "__enter__": lambda self: type(
-                "Response",
-                (),
-                {"read": lambda _self: __import__("json").dumps(fake_anthropic).encode("utf-8")},
-            )(),
-            "__exit__": lambda self, exc_type, exc, tb: False,
+    converted_mutation = client.post(
+        "/api/sql/convert",
+        json={
+            "instruction": "Create a column Bonus = Salary * 0.05",
+            "columns": ["id", "name", "salary"],
+            "rows": rows,
+            "tables": {"employees": {"columns": ["id", "name", "salary"], "rows": rows}},
         },
-    )()
-    with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=False):
-        with patch("urllib.request.urlopen", return_value=response_context):
-            mocked_generation = client.post(
-                "/api/sql/natural-language",
-                json={"instruction": "Show ten rows", "tables": {
-                    "dataset": {"columns": ["id", "name"], "rows": [{"id": 1, "name": "Asha"}]}
-                }},
-            )
-    assert mocked_generation.status_code == 200
-    assert mocked_generation.json()["sql"] == "SELECT * FROM dataset LIMIT 10"
+    )
+    assert converted_mutation.status_code == 200
+    assert converted_mutation.json()["status"] == "success"
+    assert converted_mutation.json()["mutating"] is True
+    assert "BONUS" in converted_mutation.json()["sql"].upper()
+    converted_execution = execute_sql_engine(
+        rows=rows,
+        columns=["id", "name", "salary"],
+        sql=converted_mutation.json()["sql"],
+    )
+    assert converted_execution["status"] == "success"
+    assert converted_execution["updated_dataset"]["columns"][-1] == "Bonus"
+    assert [row["Bonus"] for row in converted_execution["rows"]] == [2500.0, 3100.0]
+
+    analyst_mutation = client.post(
+        "/api/datasets/analyst",
+        json={
+            "columns": ["id", "name", "salary"],
+            "rows": rows,
+            "instruction": "Delete all rows",
+            "sql_override": "DELETE FROM dataset",
+        },
+    )
+    assert analyst_mutation.status_code == 200
+    assert analyst_mutation.json()["status"] == "error"
+    assert analyst_mutation.json()["sql"] == ""
+    assert "read-only" in analyst_mutation.json()["error"].lower()
+
+    removed_claude_route = client.post(
+        "/api/sql/natural-language",
+        json={"instruction": "Show all rows"},
+    )
+    assert removed_claude_route.status_code == 404
 
     windowed = execute_sql_engine(
         rows=rows,
@@ -148,6 +161,17 @@ def test_phase3_sql_operations():
     assert ctas_insert["status"] == "success"
     assert ctas_insert["derived_tables"][0]["row_count"] == 2
 
+    try:
+        execute_sql_engine(
+            rows=[{"id": 1}],
+            columns=["id"],
+            column_types={"id": "INTEGER); DROP TABLE dataset; --"},
+            sql="SELECT * FROM dataset",
+        )
+        raise AssertionError("Expected invalid persisted column type to be rejected")
+    except ValueError as error:
+        assert "Unsupported persisted SQL column type" in str(error)
+
     unpivot_table = execute_sql_engine(
         rows=[{"A": 10, "B": 20}],
         columns=["A", "B"],
@@ -163,7 +187,10 @@ def test_phase3_sql_operations():
     )
     assert rename_table["status"] == "success"
     assert rename_table["active_dropped"] is True
-    assert {"name": "customers2", "columns": ["id", "name"], "rows": [{"id": 1, "name": "A"}], "row_count": 1} in rename_table["derived_tables"]
+    renamed_table = next(table for table in rename_table["derived_tables"] if table["name"] == "customers2")
+    assert renamed_table["columns"] == ["id", "name"]
+    assert renamed_table["rows"] == [{"id": 1, "name": "A"}]
+    assert renamed_table["row_count"] == 1
 
     try:
         execute_sql_engine(

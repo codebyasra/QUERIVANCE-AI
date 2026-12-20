@@ -191,7 +191,9 @@ def test_all():
             instruction="Create a column Bonus = Salary * 0.05",
         )
     )
-    assert api_res["status"] == "success" and "Bonus" in api_res["updated_dataset"]["columns"]
+    assert api_res["status"] == "error"
+    assert "read-only" in api_res["error"].lower()
+    assert api_res["sql"] == ""
 
     print("ALL 17 COMPREHENSIVE ANALYST & SQL ENGINE TEST GROUPS PASSED!")
 

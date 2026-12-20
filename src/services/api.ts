@@ -4,6 +4,7 @@ export interface WorkspaceDataset {
   id: string
   name: string
   columns: string[]
+  column_types?: Record<string, string>
   rows: Record<string, unknown>[]
   uploadedAt?: string
   isSample?: boolean
@@ -52,7 +53,11 @@ export interface SandboxQueryResponse {
   rows?: Record<string, unknown>[]
   row_count?: number
   mutated?: boolean
-  updated_dataset?: { columns: string[]; rows: Record<string, unknown>[] } | null
+  updated_dataset?: {
+    columns: string[]
+    column_types?: Record<string, string>
+    rows: Record<string, unknown>[]
+  } | null
   sandbox?: WorkspaceDataset[]
   derived_tables?: unknown[]
   dropped_tables?: string[]
@@ -81,41 +86,50 @@ export async function classifySQL(sql: string): Promise<{ status: string; statem
   return response.json()
 }
 
-export interface NaturalLanguageSQLResponse {
-  status: string
-  sql: string
-  statements: SQLStatementClassification[]
-}
-
-export async function generateNaturalLanguageSQL(
-  instruction: string,
-  tables?: Record<string, { columns: string[]; rows: Record<string, unknown>[] }>,
-  sessionId?: string,
-  ownerToken?: string
-): Promise<NaturalLanguageSQLResponse> {
-  const headers = new Headers({ 'Content-Type': 'application/json' })
-  if (ownerToken) headers.set('X-Workspace-Owner-Token', ownerToken)
-  const response = await fetch(`${API_BASE_URL}/api/sql/natural-language`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ instruction, session_id: sessionId, tables }),
-  })
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'Claude SQL generation failed')
-  }
-  return response.json()
-}
-
 export interface AnalystPayload {
   dataset_name: string
   columns: string[]
   rows: Record<string, unknown>[]
   tables?: Record<string, { columns: string[]; rows: Record<string, unknown>[] }>
   instruction: string
-  sql_override?: string
   confirmed?: boolean
   mismatch_strategy?: string
+}
+
+export interface SQLConversionPayload {
+  instruction: string
+  columns: string[]
+  rows: Record<string, unknown>[]
+  tables: Record<string, { columns: string[]; rows: Record<string, unknown>[] }>
+}
+
+export interface SQLConversionResponse {
+  status: 'success' | 'needs_clarification' | 'error'
+  operation: string
+  sql: string
+  explanation: string
+  error?: string | null
+  mutating?: boolean
+  destructive?: boolean
+  available_columns?: string[]
+  clarification_options?: { id: string; label: string }[]
+}
+
+export async function convertNaturalLanguageToSQL(
+  payload: SQLConversionPayload
+): Promise<SQLConversionResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/sql/convert`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.detail || 'Could not convert the instruction to SQL')
+  }
+
+  return response.json() as Promise<SQLConversionResponse>
 }
 
 export interface AnalystResponse {
