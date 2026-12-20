@@ -13,7 +13,11 @@ import {
   applyWorkspaceSandbox,
   createWorkspace,
   discardWorkspaceSandbox,
+  getPersistentWorkspaceState,
   getWorkspace,
+  listStoredDatasets,
+  savePersistentWorkspaceState,
+  syncStoredDatasets,
   syncWorkspaceDatasets,
   undoWorkspaceApply,
   WorkspaceDataset,
@@ -200,6 +204,9 @@ const toWorkspaceDataset = (dataset: Dataset): WorkspaceDataset => ({
   rows: dataset.rows,
   uploadedAt: dataset.uploadedAt,
   isSample: dataset.isSample,
+  sheetNames: dataset.sheetNames,
+  activeSheet: dataset.activeSheet,
+  originalFileAvailable: dataset.originalFileAvailable,
 })
 
 const fromWorkspaceDataset = (dataset: WorkspaceDataset): Dataset => ({
@@ -209,7 +216,32 @@ const fromWorkspaceDataset = (dataset: WorkspaceDataset): Dataset => ({
   rows: dataset.rows,
   uploadedAt: dataset.uploadedAt ?? new Date().toISOString(),
   isSample: dataset.isSample,
+  sheetNames: dataset.sheetNames,
+  activeSheet: dataset.activeSheet,
+  originalFileAvailable: dataset.originalFileAvailable,
 })
+
+function workspaceStatePatch(value: Record<string, unknown>): Partial<PersistedWorkspace> {
+  const patch: Partial<PersistedWorkspace> = {}
+  if (typeof value.activeDatasetId === 'string') patch.activeDatasetId = value.activeDatasetId
+  if (Array.isArray(value.charts)) patch.charts = value.charts as ChartConfig[]
+  if (Array.isArray(value.widgets)) patch.widgets = value.widgets as DashboardWidget[]
+  if (typeof value.layoutVersion === 'number') patch.layoutVersion = value.layoutVersion
+  if (Array.isArray(value.documents)) patch.documents = value.documents as DocumentItem[]
+  if (Array.isArray(value.reports)) patch.reports = value.reports as ReportDraft[]
+  if (typeof value.reportVersion === 'number') patch.reportVersion = value.reportVersion
+  if (Array.isArray(value.pinnedInsightIds) && value.pinnedInsightIds.every(id => typeof id === 'string')) {
+    patch.pinnedInsightIds = value.pinnedInsightIds as string[]
+  }
+  if (Array.isArray(value.dismissedInsightIds) && value.dismissedInsightIds.every(id => typeof id === 'string')) {
+    patch.dismissedInsightIds = value.dismissedInsightIds as string[]
+  }
+  if (value.profile && typeof value.profile === 'object' && !Array.isArray(value.profile)) {
+    patch.profile = { ...DEFAULT_PROFILE, ...value.profile as Partial<UserProfile> }
+  }
+  if (Array.isArray(value.activity)) patch.activity = value.activity as ActivityItem[]
+  return patch
+}
 
 interface WorkspaceContextValue extends PersistedWorkspace {
   activeDataset: Dataset | undefined
@@ -257,8 +289,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [serverSession, setServerSession] = useState<WorkspaceSession | null>(null)
   const [serverSessionReady, setServerSessionReady] = useState(false)
+  const [persistentStorageReady, setPersistentStorageReady] = useState(false)
   const sessionCreationRef = useRef<Promise<WorkspaceSession> | null>(null)
   const sessionRef = useRef<{ id: string; token: string } | null>(null)
+  const initialDatasetsRef = useRef(state.datasets)
+  const syncServerDatasetsRef = useRef<
+    ((datasets?: Dataset[]) => Promise<WorkspaceSession | null>) | null
+  >(null)
 
   useEffect(() => {
     // Strip heavy undo history beyond 5 steps before persisting
@@ -281,6 +318,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setToasts(prev => prev.filter(t => t.id !== id))
     }, 3600)
   }, [])
+
+  useEffect(() => {
+    if (!persistentStorageReady) return
+    const timer = window.setTimeout(() => {
+      const { datasets: _datasets, ...metadata } = state
+      void savePersistentWorkspaceState(metadata).catch(error => {
+        notify(error instanceof Error ? error.message : 'Could not save workspace metadata', 'error')
+      })
+    }, 400)
+    return () => window.clearTimeout(timer)
+  }, [notify, persistentStorageReady, state])
 
   const replaceDatasetsFromServer = useCallback((datasets: WorkspaceDataset[]) => {
     setState(prev => {
@@ -349,18 +397,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
   }, [notify, serverSession, state.datasets])
 
-  useEffect(() => {
-    let cancelled = false
-    ensureServerSession().then(session => {
-      if (cancelled || !session) return
-      // Session restoration uses server Working as the frontend source of truth.
-      if (session.working?.length) replaceDatasetsFromServer(session.working)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, []) // Session restoration is intentionally run once per provider mount.
-
   const syncServerDatasets = useCallback(async (
     datasets?: Dataset[]
   ): Promise<WorkspaceSession | null> => {
@@ -369,6 +405,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (!session || !credentials) return null
     try {
       const source = datasets ?? state.datasets
+      await syncStoredDatasets(source.map(toWorkspaceDataset))
       const synced = await syncWorkspaceDatasets(
         credentials.id,
         credentials.token,
@@ -383,15 +420,77 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [ensureServerSession, notify, state.datasets])
 
   useEffect(() => {
-    if (!serverSessionReady || !sessionRef.current) return
-    void syncServerDatasets(state.datasets)
-  }, [state.datasets, serverSessionReady]) // Sync dataset changes only.
+    syncServerDatasetsRef.current = syncServerDatasets
+  }, [syncServerDatasets])
+
+  useEffect(() => {
+    let cancelled = false
+
+    const restorePersistentWorkspace = async () => {
+      const localDatasets = initialDatasetsRef.current
+      let storedDatasets: WorkspaceDataset[] = []
+      let storedState: Record<string, unknown> | null = null
+      try {
+        const [datasetResponse, stateResponse] = await Promise.all([
+          listStoredDatasets(),
+          getPersistentWorkspaceState(),
+        ])
+        storedDatasets = datasetResponse.datasets
+        storedState = stateResponse.state
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not restore persistent workspace data', 'error')
+      }
+
+      if (cancelled) return
+      if (storedState) {
+        const patch = workspaceStatePatch(storedState)
+        setState(previous => ({ ...previous, ...patch, datasets: previous.datasets }))
+        if (Array.isArray(storedState.sql_saved_queries)) {
+          localStorage.setItem('qv_saved_sql_queries', JSON.stringify(storedState.sql_saved_queries))
+        }
+        if (Array.isArray(storedState.sql_history)) {
+          localStorage.setItem('qv_sql_history', JSON.stringify(storedState.sql_history))
+        }
+      }
+
+      if (storedDatasets.length) replaceDatasetsFromServer(storedDatasets)
+      setPersistentStorageReady(true)
+
+      const session = await ensureServerSession()
+      if (cancelled || !session) return
+      const credentials = sessionRef.current
+      if (!credentials) return
+
+      const source = storedDatasets.length
+        ? storedDatasets
+        : session.working.length
+          ? session.working
+          : localDatasets.map(toWorkspaceDataset)
+
+      try {
+        if (!storedDatasets.length) await syncStoredDatasets(source)
+        const synchronized = storedDatasets.length
+          ? await syncWorkspaceDatasets(credentials.id, credentials.token, source)
+          : session
+        setServerSession(synchronized)
+        if (synchronized.working.length) replaceDatasetsFromServer(synchronized.working)
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not synchronize restored datasets', 'error')
+      }
+    }
+
+    void restorePersistentWorkspace()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const applyServerSandbox = useCallback(async (): Promise<WorkspaceSession | null> => {
     const credentials = sessionRef.current
     if (!credentials) return null
     try {
       const applied = await applyWorkspaceSandbox(credentials.id, credentials.token)
+      await syncStoredDatasets(applied.working)
       setServerSession(applied)
       replaceDatasetsFromServer(applied.working)
       notify('Sandbox changes applied to Working data', 'success')
@@ -422,6 +521,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (!credentials) return null
     try {
       const undone = await undoWorkspaceApply(credentials.id, credentials.token)
+      await syncStoredDatasets(undone.working)
       setServerSession(undone)
       replaceDatasetsFromServer(undone.working)
       notify('Last applied workspace change undone', 'success')
@@ -466,9 +566,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const addDataset = useCallback(
     (ds: Dataset) => {
+      const nextDatasets = [ds, ...state.datasets]
       setState(prev => ({
         ...prev,
-        datasets: [ds, ...prev.datasets],
+        datasets: nextDatasets,
         activeDatasetId: ds.id,
         activity: [
           {
@@ -481,8 +582,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         ].slice(0, 25),
       }))
       notify(`Loaded "${ds.name}" (${ds.rows.length} rows)`, 'success')
+      queueMicrotask(() => void syncServerDatasetsRef.current?.(nextDatasets))
     },
-    [notify]
+    [notify, state.datasets]
   )
 
   const removeDataset = useCallback(
@@ -490,11 +592,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setState(prev => {
         const remaining = prev.datasets.filter(d => d.id !== id)
         if (!remaining.length) return prev
-        return {
+        const next = {
           ...prev,
           datasets: remaining,
           activeDatasetId: prev.activeDatasetId === id ? remaining[0].id : prev.activeDatasetId,
         }
+        queueMicrotask(() => void syncServerDatasetsRef.current?.(remaining))
+        return next
       })
       notify('Dataset removed from workspace', 'info')
     },
@@ -503,9 +607,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const applyDatasetTransform = useCallback(
     (id: string, nextColumns: string[], nextRows: Row[], label: string) => {
-      setState(prev => ({
-        ...prev,
-        datasets: prev.datasets.map(d => {
+      setState(prev => {
+        const nextDatasets = prev.datasets.map(d => {
           if (d.id !== id) return d
           const prevSnap = { columns: d.columns, rows: d.rows, label }
           return {
@@ -515,8 +618,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             history: [...(d.history ?? []), prevSnap].slice(-10),
             future: [],
           }
-        }),
-        activity: [
+        })
+        queueMicrotask(() => void syncServerDatasetsRef.current?.(nextDatasets))
+        return {
+          ...prev,
+          datasets: nextDatasets,
+          activity: [
           {
             id: `act-${Date.now()}`,
             action: 'Dataset transformed',
@@ -524,8 +631,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             timestamp: new Date().toISOString(),
           },
           ...prev.activity,
-        ].slice(0, 25),
-      }))
+          ].slice(0, 25),
+        }
+      })
       notify(label, 'success')
     },
     [notify]
@@ -533,9 +641,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const undoDataset = useCallback(
     (id: string) => {
-      setState(prev => ({
-        ...prev,
-        datasets: prev.datasets.map(d => {
+      setState(prev => {
+        const nextDatasets = prev.datasets.map(d => {
           if (d.id !== id || !d.history?.length) return d
           const last = d.history[d.history.length - 1]
           return {
@@ -545,8 +652,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             history: d.history.slice(0, -1),
             future: [...(d.future ?? []), { columns: d.columns, rows: d.rows, label: last.label }],
           }
-        }),
-      }))
+        })
+        queueMicrotask(() => void syncServerDatasetsRef.current?.(nextDatasets))
+        return { ...prev, datasets: nextDatasets }
+      })
       notify('Undid last dataset transform', 'info')
     },
     [notify]
@@ -554,9 +663,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const redoDataset = useCallback(
     (id: string) => {
-      setState(prev => ({
-        ...prev,
-        datasets: prev.datasets.map(d => {
+      setState(prev => {
+        const nextDatasets = prev.datasets.map(d => {
           if (d.id !== id || !d.future?.length) return d
           const next = d.future[d.future.length - 1]
           return {
@@ -566,8 +674,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             future: d.future.slice(0, -1),
             history: [...(d.history ?? []), { columns: d.columns, rows: d.rows, label: next.label }],
           }
-        }),
-      }))
+        })
+        queueMicrotask(() => void syncServerDatasetsRef.current?.(nextDatasets))
+        return { ...prev, datasets: nextDatasets }
+      })
       notify('Redid dataset transform', 'info')
     },
     [notify]
@@ -886,8 +996,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const resetDemoWorkspace = useCallback(() => {
     storage.remove(STORAGE_KEY)
+    const resetDatasets = SAMPLE_DATASETS
     setState({
-      datasets: SAMPLE_DATASETS,
+      datasets: resetDatasets,
       activeDatasetId: SAMPLE_DATASETS[0].id,
       charts: SAMPLE_CHARTS,
       widgets: SAMPLE_WIDGETS,
@@ -907,6 +1018,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         },
       ],
     })
+    queueMicrotask(() => void syncServerDatasetsRef.current?.(resetDatasets))
     notify('Demo workspace restored to defaults', 'success')
   }, [notify])
 

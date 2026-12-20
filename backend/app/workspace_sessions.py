@@ -5,9 +5,9 @@ import sqlite3
 import threading
 import uuid
 import re
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from app.sql_engine import execute_sql_engine
 from app.sql_security import (
@@ -16,9 +16,10 @@ from app.sql_security import (
     sanitize_sql_error,
     validate_sql_statements,
 )
+from app.storage_config import WORKSPACE_DB_PATH
 
 
-DB_PATH = Path(__file__).resolve().parent.parent / ".workspace_sessions.sqlite3"
+DB_PATH = WORKSPACE_DB_PATH
 LOCK = threading.RLock()
 
 
@@ -30,10 +31,18 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_workspace_db() -> None:
@@ -291,37 +300,17 @@ def run_sandbox_sql(
     destructive = is_destructive_sql(statements)
     if requires_confirmation and not confirmed:
         affected_rows = len(active["rows"])
-        delete_match = re.search(
-            r"^\s*delete\s+from\s+(?:dataset|\"dataset\")(?:\s+where\s+(.+))?$",
-            sql,
-            re.IGNORECASE | re.DOTALL,
-        )
-        update_match = re.search(
-            r"^\s*update\s+(?:dataset|\"dataset\")\s+set\b",
-            sql,
-            re.IGNORECASE,
-        )
-        if delete_match and delete_match.group(1):
-            preview_sql = f"SELECT COUNT(*) AS affected_rows FROM dataset WHERE {delete_match.group(1)}"
-        elif update_match:
-            where_match = re.search(r"\bwhere\b(.+)$", sql, re.IGNORECASE | re.DOTALL)
-            preview_sql = (
-                f"SELECT COUNT(*) AS affected_rows FROM dataset WHERE {where_match.group(1)}"
-                if where_match
-                else "SELECT COUNT(*) AS affected_rows FROM dataset"
-            )
-        else:
-            preview_sql = None
-
-        if preview_sql:
+        try:
             preview = execute_sql_engine(
                 rows=active["rows"],
                 columns=active["columns"],
                 dataset_name=active["name"],
                 tables=tables_payload,
-                sql=preview_sql,
+                sql=sql,
             )
-            affected_rows = int(preview["rows"][0]["affected_rows"]) if preview["rows"] else 0
+            affected_rows = int(preview.get("affected_rows") or 0)
+        except Exception as error:
+            raise ValueError(f"DuckDB confirmation preview failed: {sanitize_sql_error(error)}")
         return {
             "status": "confirmation_required",
             "confirmation_required": True,

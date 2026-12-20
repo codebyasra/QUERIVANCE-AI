@@ -1,4 +1,5 @@
 import io, json
+import uuid
 from fastapi.testclient import TestClient
 from app.main import app
 
@@ -12,7 +13,11 @@ csv = """Cust_id,FirstName,LastName,Salary,Employee_ID,City
 10,Vikram,Singh,80000,30,Hyderabad
 ,Ghost,NoId,1,31,Pune
 """
-up = c.post("/api/datasets/upload", files={"file": ("customers.csv", csv, "text/csv")})
+up = c.post(
+    "/api/datasets/upload",
+    headers={"X-Data-Owner-Token": str(uuid.uuid4())},
+    files={"file": ("customers.csv", csv, "text/csv")},
+)
 print("upload:", up.status_code)
 rows = up.json()["rows"]
 print("Cust_id as uploaded (note floats):", [r["Cust_id"] for r in rows][:4])

@@ -1,0 +1,304 @@
+import sqlite3
+import io
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from app import dataset_store, project_store, storage_config, workspace_sessions
+from app.main import app
+
+
+def test_uploaded_file_is_durable_and_owner_scoped(tmp_path, monkeypatch):
+    database_path = tmp_path / "persistent.sqlite3"
+    upload_directory = tmp_path / "uploads"
+    monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", database_path)
+    monkeypatch.setattr(dataset_store, "UPLOAD_DIR", upload_directory)
+    token = str(uuid.uuid4())
+    csv_content = b"customer,revenue\nNorth,125\nSouth,200\n"
+
+    with TestClient(app) as client:
+        uploaded = client.post(
+            "/api/datasets/upload",
+            headers={"X-Data-Owner-Token": token},
+            files={"file": ("regional.csv", csv_content, "text/csv")},
+        )
+        assert uploaded.status_code == 200
+        dataset = uploaded.json()
+        dataset_id = dataset["id"]
+        assert dataset["originalFileAvailable"] is True
+        assert dataset["rows"] == [
+            {"customer": "North", "revenue": 125},
+            {"customer": "South", "revenue": 200},
+        ]
+
+        downloaded = client.get(
+            f"/api/datasets/{dataset_id}/file",
+            headers={"X-Data-Owner-Token": token},
+        )
+        assert downloaded.status_code == 200
+        assert downloaded.content == csv_content
+
+        synchronized = client.post(
+            "/api/datasets/sync",
+            headers={"X-Data-Owner-Token": token},
+            json={"datasets": [{
+                **dataset,
+                "rows": [
+                    {"customer": "North", "revenue": 130},
+                    {"customer": "South", "revenue": 200},
+                ],
+            }]},
+        )
+        assert synchronized.status_code == 200
+        assert synchronized.json()["datasets"][0]["rows"][0]["revenue"] == 130
+        unchanged_original = client.get(
+            f"/api/datasets/{dataset_id}/file",
+            headers={"X-Data-Owner-Token": token},
+        )
+        assert unchanged_original.content == csv_content
+
+        denied_list = client.get(
+            "/api/datasets",
+            headers={"X-Data-Owner-Token": str(uuid.uuid4())},
+        )
+        denied_file = client.get(
+            f"/api/datasets/{dataset_id}/file",
+            headers={"X-Data-Owner-Token": str(uuid.uuid4())},
+        )
+        assert denied_list.status_code == 200
+        assert denied_list.json()["datasets"] == []
+        assert denied_file.status_code == 404
+
+        saved = client.put(
+            "/api/workspace/state",
+            headers={"X-Data-Owner-Token": token},
+            json={"state": {"charts": [{"id": "chart-1"}]}},
+        )
+        assert saved.status_code == 200
+        client.put(
+            "/api/workspace/state",
+            headers={"X-Data-Owner-Token": token},
+            json={"state": {"sql_saved_queries": [{"id": "query-1"}]}},
+        )
+
+    with TestClient(app) as restarted_client:
+        restored = restarted_client.get(
+            "/api/datasets",
+            headers={"X-Data-Owner-Token": token},
+        )
+        state = restarted_client.get(
+            "/api/workspace/state",
+            headers={"X-Data-Owner-Token": token},
+        )
+        assert restored.status_code == 200
+        assert [item["id"] for item in restored.json()["datasets"]] == [dataset_id]
+        assert restored.json()["datasets"][0]["rows"][0]["revenue"] == 130
+        assert state.json()["state"] == {
+            "charts": [{"id": "chart-1"}],
+            "sql_saved_queries": [{"id": "query-1"}],
+        }
+
+
+def test_legacy_sqlite_databases_copy_only_when_missing(tmp_path, monkeypatch):
+    legacy_directory = tmp_path / "legacy"
+    persistent_directory = tmp_path / "mounted"
+    legacy_directory.mkdir()
+    legacy_database = legacy_directory / ".project_workspace.sqlite3"
+    with closing(sqlite3.connect(legacy_database)) as connection:
+        connection.execute("CREATE TABLE preserved (value TEXT)")
+        connection.execute("INSERT INTO preserved VALUES ('existing-projects')")
+        connection.commit()
+
+    monkeypatch.setattr(storage_config, "BACKEND_DIR", legacy_directory)
+    monkeypatch.setattr(storage_config, "DATA_DIR", persistent_directory)
+    monkeypatch.setattr(storage_config, "UPLOAD_DIR", persistent_directory / "uploads")
+    storage_config.prepare_storage()
+
+    copied_database = persistent_directory / ".project_workspace.sqlite3"
+    with closing(sqlite3.connect(copied_database)) as connection:
+        assert connection.execute("SELECT value FROM preserved").fetchone()[0] == "existing-projects"
+
+    with closing(sqlite3.connect(copied_database)) as connection:
+        connection.execute("UPDATE preserved SET value = 'destination-data'")
+        connection.commit()
+    storage_config.prepare_storage()
+    with closing(sqlite3.connect(copied_database)) as connection:
+        assert connection.execute("SELECT value FROM preserved").fetchone()[0] == "destination-data"
+
+
+def test_render_requires_a_persistent_storage_directory(monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("QUERYVANCE_DATA_DIR", raising=False)
+    try:
+        storage_config.prepare_storage()
+    except RuntimeError as error:
+        assert "QUERYVANCE_DATA_DIR" in str(error)
+    else:
+        raise AssertionError("Render startup must require a persistent storage directory.")
+
+
+def test_render_requires_the_mounted_disk_and_keeps_uploads_on_it(
+    monkeypatch, tmp_path
+):
+    data_directory = Path("/var/data").resolve()
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("QUERYVANCE_DATA_DIR", "/var/data")
+    monkeypatch.setattr(storage_config, "DATA_DIR", data_directory)
+    monkeypatch.setattr(storage_config, "UPLOAD_DIR", data_directory / "uploads")
+    monkeypatch.setattr(type(data_directory), "is_mount", lambda _: False)
+
+    try:
+        storage_config.prepare_storage()
+    except RuntimeError as error:
+        assert "/var/data" in str(error)
+    else:
+        raise AssertionError("Render startup must reject an unmounted data directory.")
+
+    monkeypatch.setattr(type(data_directory), "is_mount", lambda _: True)
+    monkeypatch.setattr(storage_config, "UPLOAD_DIR", tmp_path / "uploads")
+    try:
+        storage_config.prepare_storage()
+    except RuntimeError as error:
+        assert "QUERYVANCE_UPLOAD_DIR" in str(error)
+    else:
+        raise AssertionError("Render uploads must remain on the persistent disk.")
+
+
+def test_render_requires_an_https_frontend_origin(monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("FRONTEND_ORIGINS", "http://localhost:5173")
+
+    try:
+        with TestClient(app):
+            pass
+    except RuntimeError as error:
+        assert "FRONTEND_ORIGINS" in str(error)
+    else:
+        raise AssertionError("Render startup must reject a non-HTTPS frontend origin.")
+
+
+def test_xlsx_upload_preserves_source_file(tmp_path, monkeypatch):
+    database_path = tmp_path / "xlsx.sqlite3"
+    upload_directory = tmp_path / "uploads"
+    monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", database_path)
+    monkeypatch.setattr(dataset_store, "UPLOAD_DIR", upload_directory)
+    content = io.BytesIO()
+    pd.DataFrame([{"department": "Sales", "total": 42}]).to_excel(
+        content,
+        index=False,
+        engine="openpyxl",
+    )
+    xlsx_content = content.getvalue()
+    token = str(uuid.uuid4())
+
+    with TestClient(app) as client:
+        uploaded = client.post(
+            "/api/datasets/upload",
+            headers={"X-Data-Owner-Token": token},
+            files={"file": ("totals.xlsx", xlsx_content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert uploaded.status_code == 200
+        assert uploaded.json()["rows"] == [{"department": "Sales", "total": 42}]
+        downloaded = client.get(
+            f"/api/datasets/{uploaded.json()['id']}/file",
+            headers={"X-Data-Owner-Token": token},
+        )
+        assert downloaded.content == xlsx_content
+
+
+def test_project_workflow_uses_the_shared_stored_dataset(tmp_path, monkeypatch):
+    monkeypatch.setattr(project_store, "DB_PATH", tmp_path / "projects.sqlite3")
+    monkeypatch.setattr(workspace_sessions, "DB_PATH", tmp_path / "sessions.sqlite3")
+    monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", tmp_path / "datasets.sqlite3")
+    monkeypatch.setattr(dataset_store, "UPLOAD_DIR", tmp_path / "uploads")
+    token = str(uuid.uuid4())
+    dataset_id = "shared-sales"
+    headers = {
+        "X-Project-Owner-Token": token,
+        "X-Data-Owner-Token": token,
+    }
+
+    with TestClient(app) as client:
+        stored = client.post(
+            "/api/datasets/sync",
+            headers=headers,
+            json={"datasets": [{
+                "id": dataset_id,
+                "name": "sales.csv",
+                "columns": ["region", "revenue"],
+                "rows": [{"region": "West", "revenue": 31}],
+            }]},
+        )
+        assert stored.status_code == 200
+        project = client.post(
+            "/api/projects",
+            headers=headers,
+            json={"name": "Shared dataset workflow"},
+        ).json()["project"]
+        linked = client.post(
+            f"/api/projects/{project['id']}/resources",
+            headers=headers,
+            json={"resource_type": "datasets", "resource": {
+                "id": dataset_id,
+                "name": "sales.csv",
+                "columns": ["region", "revenue"],
+            }},
+        )
+        assert linked.status_code == 200
+        assert linked.json()["resources"]["dataset_ids"] == [dataset_id]
+
+        workflow = client.post(
+            f"/api/projects/{project['id']}/resources",
+            headers=headers,
+            json={"resource_type": "workflows", "resource": {
+                "id": "shared-source",
+                "name": "Read shared data",
+                "dataset_id": dataset_id,
+                "stages": [
+                    {"kind": "dataset"},
+                    {"kind": "sql", "sql": "SELECT SUM(revenue) AS revenue FROM dataset"},
+                ],
+            }},
+        )
+        assert workflow.status_code == 200
+        executed = client.post(
+            f"/api/projects/{project['id']}/workflows/shared-source/execute",
+            headers=headers,
+        )
+        assert executed.status_code == 200
+        assert executed.json()["stages"][1]["output"]["rows"] == [{"revenue": 31}]
+
+
+def test_project_resources_survive_a_new_app_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(project_store, "DB_PATH", tmp_path / "projects.sqlite3")
+    token = str(uuid.uuid4())
+    headers = {"X-Project-Owner-Token": token}
+
+    with TestClient(app) as first_client:
+        created = first_client.post(
+            "/api/projects",
+            headers=headers,
+            json={"name": "Persistent project"},
+        )
+        project = created.json()["project"]
+        saved = first_client.post(
+            f"/api/projects/{project['id']}/resources",
+            headers=headers,
+            json={"resource_type": "saved_queries", "resource": {
+                "id": "monthly-revenue",
+                "name": "Monthly revenue",
+                "sql": "SELECT 1",
+            }},
+        )
+        assert saved.status_code == 200
+
+    with TestClient(app) as restarted_client:
+        restored = restarted_client.get(
+            f"/api/projects/{project['id']}",
+            headers=headers,
+        )
+        assert restored.status_code == 200
+        assert restored.json()["resources"]["saved_queries"][0]["id"] == "monthly-revenue"

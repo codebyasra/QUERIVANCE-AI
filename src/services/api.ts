@@ -7,6 +7,9 @@ export interface WorkspaceDataset {
   rows: Record<string, unknown>[]
   uploadedAt?: string
   isSample?: boolean
+  sheetNames?: string[]
+  activeSheet?: string
+  originalFileAvailable?: boolean
 }
 
 export interface WorkspaceSession {
@@ -17,6 +20,27 @@ export interface WorkspaceSession {
   original: WorkspaceDataset[]
   working: WorkspaceDataset[]
   sandbox: WorkspaceDataset[]
+}
+
+export interface ProjectResourceMap {
+  dataset_ids: string[]
+  datasets: Record<string, unknown>[]
+  saved_queries: Record<string, unknown>[]
+  visualizations: Record<string, unknown>[]
+  dashboards: Record<string, unknown>[]
+  workflows: Record<string, unknown>[]
+  reports: Record<string, unknown>[]
+}
+
+export interface ProjectRecord {
+  id: string
+  name: string
+  description: string
+  status: string
+  archived: boolean
+  created_at: string
+  updated_at: string
+  resources: ProjectResourceMap
 }
 
 export interface SandboxQueryResponse {
@@ -142,6 +166,7 @@ export async function uploadDataset(file: File) {
 
   const response = await fetch(`${API_BASE_URL}/api/datasets/upload`, {
     method: 'POST',
+    headers: { 'X-Data-Owner-Token': getPersistentOwnerToken() },
     body: formData,
   })
 
@@ -151,6 +176,76 @@ export async function uploadDataset(file: File) {
   }
 
   return response.json()
+}
+
+const DATA_OWNER_TOKEN_KEY = 'qv_data_owner_token'
+const PROJECT_OWNER_TOKEN_KEY = 'qv_project_owner_token'
+
+export function setPersistentOwnerToken(token: string): void {
+  const cleaned = token.trim()
+  if (!cleaned) return
+  localStorage.setItem(DATA_OWNER_TOKEN_KEY, cleaned)
+  localStorage.setItem(PROJECT_OWNER_TOKEN_KEY, cleaned)
+  sessionStorage.setItem(PROJECT_OWNER_TOKEN_KEY, cleaned)
+}
+
+export function getPersistentOwnerToken(): string {
+  const existing = localStorage.getItem(DATA_OWNER_TOKEN_KEY)?.trim()
+  if (existing) return existing
+
+  const projectToken = (
+    sessionStorage.getItem(PROJECT_OWNER_TOKEN_KEY) ||
+    localStorage.getItem(PROJECT_OWNER_TOKEN_KEY) ||
+    ''
+  ).trim()
+  const token = projectToken || crypto.randomUUID()
+  setPersistentOwnerToken(token)
+  return token
+}
+
+async function persistentDataRequest<T>(
+  path: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(init.headers)
+  headers.set('X-Data-Owner-Token', getPersistentOwnerToken())
+  if (init.body && !(init.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.detail || 'Persistent workspace storage request failed')
+  }
+  return response.json() as Promise<T>
+}
+
+export function listStoredDatasets(): Promise<{ datasets: WorkspaceDataset[] }> {
+  return persistentDataRequest('/api/datasets')
+}
+
+export function syncStoredDatasets(
+  datasets: WorkspaceDataset[]
+): Promise<{ datasets: WorkspaceDataset[] }> {
+  return persistentDataRequest('/api/datasets/sync', {
+    method: 'POST',
+    body: JSON.stringify({ datasets }),
+  })
+}
+
+export function getPersistentWorkspaceState(): Promise<{
+  state: Record<string, unknown> | null
+}> {
+  return persistentDataRequest('/api/workspace/state')
+}
+
+export function savePersistentWorkspaceState(
+  state: Record<string, unknown>
+): Promise<{ status: string }> {
+  return persistentDataRequest('/api/workspace/state', {
+    method: 'PUT',
+    body: JSON.stringify({ state }),
+  })
 }
 
 export async function executeDatasetQuery(
@@ -277,5 +372,111 @@ export function syncWorkspaceDatasets(
     `/api/workspaces/${encodeURIComponent(sessionId)}/datasets/sync`,
     ownerToken,
     { method: 'POST', body: JSON.stringify({ datasets }) }
+  )
+}
+
+export async function projectRequest<T>(
+  path: string,
+  ownerToken: string | undefined,
+  init: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(init.headers)
+  headers.set('Content-Type', 'application/json')
+  if (ownerToken) headers.set('X-Project-Owner-Token', ownerToken)
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    const detail = error.detail
+    throw new Error(
+      typeof detail === 'string'
+        ? detail
+        : detail
+          ? JSON.stringify(detail)
+          : 'Project operation failed'
+    )
+  }
+  return response.json() as Promise<T>
+}
+
+export function createProject(name: string, description: string, ownerToken?: string) {
+  return projectRequest<{ project: ProjectRecord; owner_token: string }>(
+    '/api/projects',
+    ownerToken,
+    { method: 'POST', body: JSON.stringify({ name, description }) }
+  )
+}
+
+export function listProjects(ownerToken: string) {
+  return projectRequest<{ projects: ProjectRecord[] }>(
+    '/api/projects',
+    ownerToken
+  )
+}
+
+export function getProject(projectId: string, ownerToken: string) {
+  return projectRequest<ProjectRecord>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    ownerToken
+  )
+}
+
+export function updateProject(
+  projectId: string,
+  ownerToken: string,
+  patch: { name?: string; description?: string; archived?: boolean }
+) {
+  return projectRequest<ProjectRecord>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    ownerToken,
+    { method: 'PATCH', body: JSON.stringify(patch) }
+  )
+}
+
+export function deleteProject(projectId: string, ownerToken: string) {
+  return projectRequest<{ status: string }>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    ownerToken,
+    { method: 'DELETE' }
+  )
+}
+
+export function saveProjectResource(
+  projectId: string,
+  ownerToken: string,
+  resourceType: string,
+  resource: Record<string, unknown>
+) {
+  return projectRequest<ProjectRecord>(
+    `/api/projects/${encodeURIComponent(projectId)}/resources`,
+    ownerToken,
+    { method: 'POST', body: JSON.stringify({ resource_type: resourceType, resource }) }
+  )
+}
+
+export function deleteProjectResource(
+  projectId: string,
+  ownerToken: string,
+  resourceType: string,
+  resourceId: string
+) {
+  return projectRequest<ProjectRecord>(
+    `/api/projects/${encodeURIComponent(projectId)}/resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`,
+    ownerToken,
+    { method: 'DELETE' }
+  )
+}
+
+export function executeProjectWorkflow(projectId: string, ownerToken: string, workflowId: string) {
+  return projectRequest<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/execute`,
+    ownerToken,
+    { method: 'POST', body: '{}' }
+  )
+}
+
+export function listProjectWorkflowRuns(projectId: string, ownerToken: string) {
+  return projectRequest<{ runs: Record<string, unknown>[] }>(
+    `/api/projects/${encodeURIComponent(projectId)}/runs`,
+    ownerToken
   )
 }

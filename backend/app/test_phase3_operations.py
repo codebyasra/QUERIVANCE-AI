@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 import os
+from unittest.mock import patch
 
 from app.main import app
 from app.sql_security import classify_sql_statements
@@ -49,6 +50,32 @@ def test_phase3_sql_operations():
         assert natural_language.status_code in (200, 502, 422)
     else:
         assert natural_language.status_code == 503
+
+    fake_anthropic = {
+        "content": [{"type": "text", "text": "SELECT * FROM dataset LIMIT 10"}]
+    }
+    response_context = type(
+        "ResponseContext",
+        (),
+        {
+            "__enter__": lambda self: type(
+                "Response",
+                (),
+                {"read": lambda _self: __import__("json").dumps(fake_anthropic).encode("utf-8")},
+            )(),
+            "__exit__": lambda self, exc_type, exc, tb: False,
+        },
+    )()
+    with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=False):
+        with patch("urllib.request.urlopen", return_value=response_context):
+            mocked_generation = client.post(
+                "/api/sql/natural-language",
+                json={"instruction": "Show ten rows", "tables": {
+                    "dataset": {"columns": ["id", "name"], "rows": [{"id": 1, "name": "Asha"}]}
+                }},
+            )
+    assert mocked_generation.status_code == 200
+    assert mocked_generation.json()["sql"] == "SELECT * FROM dataset LIMIT 10"
 
     windowed = execute_sql_engine(
         rows=rows,
@@ -103,6 +130,40 @@ def test_phase3_sql_operations():
     assert merge_table["status"] == "success"
     assert merge_table["mutated"] is True
     assert merge_table["row_count"] == 2
+
+    pivot_table = execute_sql_engine(
+        rows=[{"Dept": "A", "Salary": 10}, {"Dept": "B", "Salary": 20}],
+        columns=["Dept", "Salary"],
+        sql="PIVOT dataset ON Dept USING sum(Salary)",
+    )
+    assert pivot_table["status"] == "success"
+    assert pivot_table["columns"] == ["A", "B"]
+
+    ctas_insert = execute_sql_engine(
+        rows=[{"c": 1, "n": "A"}, {"c": 2, "n": "B"}],
+        columns=["c", "n"],
+        sql="CREATE TABLE copy AS SELECT * FROM dataset WHERE c > 1; "
+            "INSERT INTO copy SELECT * FROM dataset WHERE c = 1",
+    )
+    assert ctas_insert["status"] == "success"
+    assert ctas_insert["derived_tables"][0]["row_count"] == 2
+
+    unpivot_table = execute_sql_engine(
+        rows=[{"A": 10, "B": 20}],
+        columns=["A", "B"],
+        sql="UNPIVOT dataset ON A, B INTO NAME metric VALUE amount",
+    )
+    assert unpivot_table["status"] == "success"
+    assert unpivot_table["row_count"] == 2
+
+    rename_table = execute_sql_engine(
+        rows=[{"id": 1, "name": "A"}],
+        columns=["id", "name"],
+        sql="ALTER TABLE dataset RENAME TO customers2",
+    )
+    assert rename_table["status"] == "success"
+    assert rename_table["active_dropped"] is True
+    assert {"name": "customers2", "columns": ["id", "name"], "rows": [{"id": 1, "name": "A"}], "row_count": 1} in rename_table["derived_tables"]
 
     try:
         execute_sql_engine(

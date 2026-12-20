@@ -3,10 +3,12 @@ import { EditorState } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { sql } from '@codemirror/lang-sql'
 import { defaultKeymap, indentWithTab } from '@codemirror/commands'
+import * as XLSX from 'xlsx'
 import {
   AlertTriangle,
   Bot,
   Database,
+  Download,
   Play,
   RotateCcw,
   Save,
@@ -18,7 +20,9 @@ import { useWorkspace } from '../../context/WorkspaceContext'
 import {
   classifySQL,
   generateNaturalLanguageSQL,
+  getPersistentWorkspaceState,
   queryWorkspaceSandbox,
+  savePersistentWorkspaceState,
 } from '../../services/api'
 
 interface HistoryEntry {
@@ -29,6 +33,14 @@ interface HistoryEntry {
 }
 
 const HISTORY_KEY = 'qv_sql_history'
+const SAVED_QUERIES_KEY = 'qv_saved_sql_queries'
+
+interface SavedQuery {
+  id: string
+  name: string
+  sql: string
+  timestamp: string
+}
 
 export default function SQLWorkspace() {
   const {
@@ -67,6 +79,35 @@ export default function SQLWorkspace() {
       return []
     }
   })
+  const [savedQueries, setSavedQueries] = useState<SavedQuery[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(SAVED_QUERIES_KEY) ?? '[]') as SavedQuery[]
+    } catch {
+      return []
+    }
+  })
+
+  useEffect(() => {
+    let cancelled = false
+    void getPersistentWorkspaceState().then(({ state }) => {
+      if (cancelled || !state) return
+      if (Array.isArray(state.sql_history)) {
+        const restoredHistory = state.sql_history as HistoryEntry[]
+        setHistory(restoredHistory)
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(restoredHistory))
+      }
+      if (Array.isArray(state.sql_saved_queries)) {
+        const restoredQueries = state.sql_saved_queries as SavedQuery[]
+        setSavedQueries(restoredQueries)
+        localStorage.setItem(SAVED_QUERIES_KEY, JSON.stringify(restoredQueries))
+      }
+    }).catch(caught => {
+      if (!cancelled) setError(caught instanceof Error ? caught.message : 'Could not restore saved SQL data')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     if (!editorHost.current) return
@@ -107,6 +148,9 @@ export default function SQLWorkspace() {
         ...previous,
       ].slice(0, 50)
       localStorage.setItem(HISTORY_KEY, JSON.stringify(next))
+      void savePersistentWorkspaceState({ sql_history: next }).catch(caught => {
+        setError(caught instanceof Error ? caught.message : 'Could not save SQL history')
+      })
       return next
     })
   }
@@ -167,7 +211,9 @@ export default function SQLWorkspace() {
       })
       setStatus(
         `${response.row_count ?? response.rows?.length ?? 0} row(s) returned${
-          response.affected_rows ? `; ${response.affected_rows} affected` : ''
+          response.mutated && response.affected_rows
+            ? `; ${response.affected_rows} affected`
+            : ''
         }`
       )
       pushHistory({ sql: text, status: 'success' })
@@ -211,10 +257,63 @@ export default function SQLWorkspace() {
     }
   }
 
-  const saveQuery = () => {
-    const savedKey = `qv_saved_sql_${Date.now()}`
-    localStorage.setItem(savedKey, getSelectionOrDocument())
-    setStatus('Query saved locally')
+  const saveQuery = async () => {
+    const text = getSelectionOrDocument()
+    if (!text) {
+      setError('Enter SQL before saving.')
+      return
+    }
+    const name = `Saved Query ${savedQueries.length + 1}`
+    const next = [
+      { id: `saved-${Date.now()}`, name, sql: text, timestamp: new Date().toISOString() },
+      ...savedQueries,
+    ].slice(0, 50)
+    setSavedQueries(next)
+    localStorage.setItem(SAVED_QUERIES_KEY, JSON.stringify(next))
+    try {
+      await savePersistentWorkspaceState({ sql_saved_queries: next })
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not save SQL query')
+      return
+    }
+    setStatus('Query saved to workspace')
+  }
+
+  const exportCsv = () => {
+    if (!result) {
+      setError('Run a query before exporting.')
+      return
+    }
+    const escapeCsv = (value: unknown) => {
+      const text = value === null || value === undefined ? '' : String(value)
+      return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+    }
+    const lines = [
+      result.columns.map(escapeCsv).join(','),
+      ...result.rows.map(row => result.columns.map(column => escapeCsv(row[column])).join(',')),
+    ]
+    const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = 'queryvance-query-results.csv'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    URL.revokeObjectURL(url)
+    setStatus('CSV export downloaded')
+  }
+
+  const exportExcel = () => {
+    if (!result) {
+      setError('Run a query before exporting.')
+      return
+    }
+    const worksheet = XLSX.utils.json_to_sheet(result.rows, { header: result.columns })
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Query Results')
+    XLSX.writeFile(workbook, 'queryvance-query-results.xlsx')
+    setStatus('Excel export downloaded')
   }
 
   const clearQuery = () => {
@@ -381,7 +480,17 @@ export default function SQLWorkspace() {
           )}
 
           <div className="card overflow-hidden">
-            <div className="border-b border-line px-4 py-3 text-sm font-bold">Query Results</div>
+            <div className="flex items-center justify-between border-b border-line px-4 py-3">
+              <div className="text-sm font-bold">Query Results</div>
+              <div className="flex gap-2">
+                <button type="button" className="btn-ghost py-1 text-xs" onClick={exportCsv} disabled={!result}>
+                  <Download size={13} /> CSV
+                </button>
+                <button type="button" className="btn-ghost py-1 text-xs" onClick={exportExcel} disabled={!result}>
+                  <Download size={13} /> Excel
+                </button>
+              </div>
+            </div>
             <div className="max-h-[420px] overflow-auto">
               {result ? (
                 <table className="w-full border-collapse text-xs">
@@ -436,6 +545,37 @@ export default function SQLWorkspace() {
                 </button>
               ))}
               {!history.length && <p className="text-xs text-muted">No queries yet.</p>}
+            </div>
+          </div>
+
+          <div className="card p-4">
+            <div className="flex items-center justify-between">
+              <p className="text-sm font-bold">Saved Queries</p>
+              {savedQueries.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-ghost py-1 text-xs"
+                  onClick={() => {
+                    setSavedQueries([])
+                    localStorage.removeItem(SAVED_QUERIES_KEY)
+                  }}
+                >
+                  <Trash2 size={13} /> Clear Saved
+                </button>
+              )}
+            </div>
+            <div className="mt-3 space-y-2">
+              {savedQueries.map(entry => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  onClick={() => replaceEditorText(entry.sql)}
+                  className="block w-full truncate rounded-lg border border-line px-3 py-2 text-left font-mono text-xs"
+                >
+                  {entry.name}: {entry.sql}
+                </button>
+              ))}
+              {!savedQueries.length && <p className="text-xs text-muted">No saved queries yet.</p>}
             </div>
           </div>
         </section>

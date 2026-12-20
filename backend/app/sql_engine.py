@@ -280,7 +280,7 @@ def execute_sql_engine(
                     targeted_alias = True
 
             res = execute_with_timeout(conn, stmt)
-            if first in {"select", "with", "describe", "show", "explain"}:
+            if first in {"select", "with", "describe", "show", "explain", "pivot", "unpivot"}:
                 last_result_df = res.fetchdf()
                 last_was_query = True
             else:

@@ -27,6 +27,7 @@ export interface Dataset {
   rows: Row[]
   sheetNames?: string[]
   activeSheet?: string
+  originalFileAvailable?: boolean
   uploadedAt: string
   isSample?: boolean
   history?: { columns: string[]; rows: Row[]; label: string }[]

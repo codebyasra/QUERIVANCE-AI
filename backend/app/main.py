@@ -1,5 +1,9 @@
+from contextlib import asynccontextmanager
+import os
+
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 import pandas as pd
 import io
 import uuid
@@ -12,27 +16,80 @@ from app.workspace_sessions import (
     create_session,
     discard_sandbox,
     get_session,
+    init_workspace_db,
     run_sandbox_sql,
     sync_workspace_datasets,
     undo_apply,
 )
+from app.project_store import (
+    create_project,
+    delete_project,
+    delete_project_resource,
+    execute_project_workflow,
+    list_projects,
+    list_workflow_runs,
+    get_project,
+    init_project_db,
+    save_project_resource,
+    update_project,
+)
+from app.dataset_store import (
+    delete_dataset,
+    get_dataset_file,
+    get_workspace_state,
+    init_dataset_db,
+    list_datasets,
+    save_dataset,
+    save_workspace_state,
+    sync_datasets,
+)
+from app.storage_config import prepare_storage
 from fastapi import Header
 from pydantic import BaseModel
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if os.environ.get("RENDER"):
+        origins = [
+            origin.strip().rstrip("/")
+            for origin in os.environ.get("FRONTEND_ORIGINS", "").split(",")
+            if origin.strip()
+        ]
+        if not origins or any(
+            not origin.startswith("https://") for origin in origins
+        ):
+            raise RuntimeError(
+                "FRONTEND_ORIGINS must contain the HTTPS origin of the deployed frontend."
+            )
+    prepare_storage()
+    init_project_db()
+    init_workspace_db()
+    init_dataset_db()
+    yield
+
 
 app = FastAPI(
     title="Queryvance AI API",
     description="Backend API for Queryvance AI",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
+configured_origins = os.environ.get("FRONTEND_ORIGINS", "")
+allowed_origins = [
+    origin.strip().rstrip("/")
+    for origin in configured_origins.split(",")
+    if origin.strip()
+] or [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -78,6 +135,14 @@ class WorkspaceSyncRequest(BaseModel):
     datasets: list[dict] = []
 
 
+class StoredDatasetSyncRequest(BaseModel):
+    datasets: list[dict] = []
+
+
+class WorkspaceStateRequest(BaseModel):
+    state: dict
+
+
 class NaturalLanguageSQLRequest(BaseModel):
     instruction: str
     session_id: str | None = None
@@ -86,6 +151,26 @@ class NaturalLanguageSQLRequest(BaseModel):
 
 class SQLClassifyRequest(BaseModel):
     sql: str
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    archived: bool | None = None
+
+
+class ProjectResourceRequest(BaseModel):
+    resource_type: str
+    resource: dict
+
+
+class ProjectResourceDeleteRequest(BaseModel):
+    resource_type: str
 
 
 @app.get("/")
@@ -103,6 +188,142 @@ def health():
         "backend": "FastAPI",
         "application": "Queryvance AI"
     }
+
+
+@app.post("/api/projects")
+def api_create_project(
+    request: ProjectCreateRequest,
+    x_project_owner_token: str | None = Header(default=None, alias="X-Project-Owner-Token"),
+):
+    try:
+        return create_project(request.name, request.description, x_project_owner_token)
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.get("/api/projects")
+def api_list_projects(
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return {"projects": list_projects(x_project_owner_token)}
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.get("/api/projects/{project_id}")
+def api_get_project(
+    project_id: str,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return get_project(project_id, x_project_owner_token)
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.patch("/api/projects/{project_id}")
+def api_update_project(
+    project_id: str,
+    request: ProjectUpdateRequest,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return update_project(
+            project_id,
+            x_project_owner_token,
+            name=request.name,
+            description=request.description,
+            archived=request.archived,
+        )
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.delete("/api/projects/{project_id}")
+def api_delete_project(
+    project_id: str,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        delete_project(project_id, x_project_owner_token)
+        return {"status": "deleted"}
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.post("/api/projects/{project_id}/resources")
+def api_save_project_resource(
+    project_id: str,
+    request: ProjectResourceRequest,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return save_project_resource(
+            project_id,
+            x_project_owner_token,
+            request.resource_type,
+            request.resource,
+        )
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.delete("/api/projects/{project_id}/resources/{resource_type}/{resource_id}")
+def api_delete_project_resource(
+    project_id: str,
+    resource_type: str,
+    resource_id: str,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return delete_project_resource(
+            project_id,
+            x_project_owner_token,
+            resource_type,
+            resource_id,
+        )
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.post("/api/projects/{project_id}/workflows/{workflow_id}/execute")
+def api_execute_project_workflow(
+    project_id: str,
+    workflow_id: str,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return execute_project_workflow(project_id, x_project_owner_token, workflow_id)
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.get("/api/projects/{project_id}/runs")
+def api_list_project_workflow_runs(
+    project_id: str,
+    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+):
+    try:
+        return {"runs": list_workflow_runs(project_id, x_project_owner_token)}
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
 @app.post("/api/sql/classify")
@@ -340,8 +561,88 @@ def sync_workspace_dataset_state(
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
+@app.get("/api/datasets")
+def api_list_datasets(
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
+    try:
+        return {"datasets": list_datasets(x_data_owner_token)}
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.post("/api/datasets/sync")
+def api_sync_datasets(
+    request: StoredDatasetSyncRequest,
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
+    if len(request.datasets) > 100:
+        raise HTTPException(status_code=400, detail="A workspace can contain at most 100 datasets.")
+    try:
+        return {"datasets": sync_datasets(request.datasets, x_data_owner_token)}
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.delete("/api/datasets/{dataset_id}")
+def api_delete_dataset(
+    dataset_id: str,
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
+    try:
+        if not delete_dataset(dataset_id, x_data_owner_token):
+            raise HTTPException(status_code=404, detail="Dataset not found.")
+        return {"status": "deleted"}
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.get("/api/datasets/{dataset_id}/file")
+def api_download_dataset_file(
+    dataset_id: str,
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
+    try:
+        stored_file = get_dataset_file(dataset_id, x_data_owner_token)
+        if not stored_file:
+            raise HTTPException(status_code=404, detail="Original dataset file not found.")
+        path, filename = stored_file
+        return FileResponse(path, filename=filename)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.get("/api/workspace/state")
+def api_get_workspace_state(
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
+    try:
+        return {"state": get_workspace_state(x_data_owner_token)}
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
+@app.put("/api/workspace/state")
+def api_save_workspace_state(
+    request: WorkspaceStateRequest,
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
+    try:
+        save_workspace_state(x_data_owner_token, request.state)
+        return {"status": "saved"}
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
+
+
 @app.post("/api/datasets/upload")
-async def upload_dataset(file: UploadFile = File(...)):
+async def upload_dataset(
+    file: UploadFile = File(...),
+    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+):
     filename = file.filename or "dataset"
     extension = filename.lower().rsplit(".", 1)[-1]
 
@@ -352,18 +653,24 @@ async def upload_dataset(file: UploadFile = File(...)):
         )
 
     try:
-        content = await file.read()
+        content = await file.read(50 * 1024 * 1024 + 1)
+        if len(content) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Dataset files must be 50 MB or smaller.")
         sheets = {}
 
         if extension == "csv":
             df = pd.read_csv(io.BytesIO(content))
             sheets["Sheet1"] = df
         else:
-            excel = pd.ExcelFile(io.BytesIO(content))
+            excel = pd.ExcelFile(
+                io.BytesIO(content),
+                engine="xlrd" if extension == "xls" else "openpyxl",
+            )
             for sheet_name in excel.sheet_names:
                 sheets[sheet_name] = pd.read_excel(
                     io.BytesIO(content),
-                    sheet_name=sheet_name
+                    sheet_name=sheet_name,
+                    engine="xlrd" if extension == "xls" else "openpyxl",
                 )
 
         if not sheets:
@@ -376,22 +683,29 @@ async def upload_dataset(file: UploadFile = File(...)):
         active_sheet = sheet_names[0]
         cols, records = serialize_dataframe(sheets[active_sheet])
 
-        return {
+        dataset = {
             "id": str(uuid.uuid4()),
             "name": filename,
             "columns": cols,
             "rows": records,
             "sheetNames": sheet_names,
             "activeSheet": active_sheet,
-            "uploadedAt": datetime.now(timezone.utc).isoformat()
+            "uploadedAt": datetime.now(timezone.utc).isoformat(),
         }
+        stored = save_dataset(
+            dataset,
+            x_data_owner_token,
+            file_content=content,
+            source_filename=filename,
+        )
+        return {**stored, "originalFileAvailable": True}
 
     except HTTPException:
         raise
     except Exception as error:
         raise HTTPException(
             status_code=400,
-            detail=f"Could not process file: {str(error)}"
+            detail=f"Could not process file: {sanitize_sql_error(error)}"
         )
     finally:
         await file.close()

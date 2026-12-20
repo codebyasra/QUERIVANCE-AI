@@ -18,6 +18,8 @@ ALLOWED_FIRST_KEYWORDS = {
     "describe",
     "show",
     "explain",
+    "pivot",
+    "unpivot",
 }
 
 BLOCKED_KEYWORDS = {
@@ -72,7 +74,7 @@ BLOCKED_FUNCTIONS = {
 StatementKind = Literal[
     "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE",
     "CREATE", "ALTER", "DROP", "TRUNCATE", "DESCRIBE", "SHOW",
-    "EXPLAIN", "OTHER",
+    "EXPLAIN", "PIVOT", "UNPIVOT", "OTHER",
 ]
 
 
@@ -107,13 +109,15 @@ def classify_sql_statements(sql: str) -> list[SQLStatementInfo]:
         "describe": "DESCRIBE",
         "show": "SHOW",
         "explain": "EXPLAIN",
+        "pivot": "PIVOT",
+        "unpivot": "UNPIVOT",
     }
     result: list[SQLStatementInfo] = []
     for text, parsed_stmt in zip(statements, parsed):
         masked = strip_sql_comments_and_literals(text)
         first = _first_keyword(masked)
         kind = first_keyword_map.get(first, "OTHER")
-        read_only = kind in {"SELECT", "WITH", "DESCRIBE", "SHOW", "EXPLAIN"}
+        read_only = kind in {"SELECT", "WITH", "DESCRIBE", "SHOW", "EXPLAIN", "PIVOT", "UNPIVOT"}
         mutating = kind in {
             "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE",
             "ALTER", "DROP", "TRUNCATE",
@@ -370,7 +374,7 @@ def validate_sql_statements(sql: str) -> list[str]:
             if kw == "set":
                 # SET is valid inside `UPDATE tbl SET col = ...`; only block standalone SET
                 continue
-            if re.search(rf"\b{kw}\b", masked, re.IGNORECASE):
+            if re.match(rf"^\s*{kw}\b", masked, re.IGNORECASE):
                 raise ValueError(f"SQL operation not allowed: {kw.upper()}")
 
         for fn in BLOCKED_FUNCTIONS:
