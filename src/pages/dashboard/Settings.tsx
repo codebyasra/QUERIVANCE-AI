@@ -1,7 +1,9 @@
 import { FormEvent, useState } from 'react'
-import { Download, RefreshCw, RotateCcw, Server, SunMoon, User } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
+import { Download, LogOut, RefreshCw, RotateCcw, Server, SunMoon, User } from 'lucide-react'
 import { DemoBadge } from '../../components/common/ui'
 import { API_BASE_URL, DEMO_MODE, IS_BACKEND_CONNECTED } from '../../config/app'
+import { useAuth } from '../../context/AuthContext'
 import { useTheme } from '../../context/ThemeContext'
 import { useWorkspace } from '../../context/WorkspaceContext'
 import { apiClient, HealthStatus } from '../../services/api/client'
@@ -10,6 +12,8 @@ import { ChartType } from '../../types/workspace'
 
 export default function Settings() {
   const { theme, setTheme } = useTheme()
+  const { user, updateAccount, logout } = useAuth()
+  const navigate = useNavigate()
   const {
     profile,
     updateProfile,
@@ -21,27 +25,47 @@ export default function Settings() {
   } = useWorkspace()
 
   const [name, setName] = useState(profile.name)
-  const [email, setEmail] = useState(profile.email)
   const [role, setRole] = useState(profile.role)
   const [workspaceName, setWorkspaceName] = useState(profile.workspaceName)
   const [health, setHealth] = useState<HealthStatus | null>(null)
   const [checking, setChecking] = useState(false)
+  const [savingAccount, setSavingAccount] = useState(false)
+  const [accountMessage, setAccountMessage] = useState('')
+  const [accountError, setAccountError] = useState('')
 
-  const saveAccount = (e: FormEvent) => {
+  const saveAccount = async (e: FormEvent) => {
     e.preventDefault()
-    updateProfile({
-      name: name.trim() || 'Demo User',
-      email: email.trim() || 'analyst@queryvance.ai',
-      role: role.trim() || 'Analyst',
-      workspaceName: workspaceName.trim() || 'Queryvance Workspace',
-    })
+    setSavingAccount(true)
+    setAccountError('')
+    setAccountMessage('')
+    try {
+      const next = {
+        full_name: name.trim(),
+        role: role.trim(),
+        workspace_name: workspaceName.trim(),
+      }
+      const saved = await updateAccount(next)
+      updateProfile({
+        name: saved.full_name,
+        email: saved.email,
+        role: saved.role,
+        workspaceName: saved.workspace_name,
+      })
+      setAccountMessage('Account profile saved.')
+    } catch (error) {
+      setAccountError(error instanceof Error ? error.message : 'Could not save account profile.')
+    } finally {
+      setSavingAccount(false)
+    }
   }
 
   const testBackend = async () => {
     setChecking(true)
-    const status = await apiClient.checkHealth()
-    setHealth(status)
-    setChecking(false)
+    try {
+      setHealth(await apiClient.checkHealth())
+    } finally {
+      setChecking(false)
+    }
   }
 
   const exportBackup = () => {
@@ -92,10 +116,11 @@ export default function Settings() {
             <label className="text-xs font-semibold text-muted">Email</label>
             <input
               type="email"
-              value={email}
-              onChange={e => setEmail(e.target.value)}
+              value={user?.email ?? profile.email}
               className="input mt-1"
+              readOnly
             />
+            <p className="mt-1 text-xs text-muted">Your account email is used to identify this private workspace.</p>
           </div>
 
           <div>
@@ -107,9 +132,30 @@ export default function Settings() {
             />
           </div>
 
-          <button type="submit" className="btn-primary">
-            Save Profile
-          </button>
+          {(accountError || accountMessage) && (
+            <p
+              className={`text-sm ${accountError ? 'text-rose-600' : 'text-emerald-700 dark:text-emerald-300'}`}
+              role={accountError ? 'alert' : 'status'}
+            >
+              {accountError || accountMessage}
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className="btn-primary" disabled={savingAccount}>
+              {savingAccount ? 'Saving…' : 'Save Profile'}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={async () => {
+                await logout()
+                navigate('/signin', { replace: true })
+              }}
+            >
+              <LogOut size={15} /> Sign out
+            </button>
+          </div>
         </form>
 
         {/* Interface & Notifications */}

@@ -1772,9 +1772,10 @@ def _split_nl_steps(instruction: str) -> list[str]:
         p = p.strip()
         if not p:
             continue
-        # Also split "action1 and action2" when right side starts with an imperative verb
+        # Also split "action1 and action2" when right side starts with an independent imperative verb,
+        # but keep single-clause modifiers like "Create column X and insert values ..." or "and set all rows to ..."
         sub = re.split(
-            r"\s+and\s+(?=(?:create|add|insert|update|change|set|delete|drop|remove|rename|convert|cast|sort|order|filter|trim|clean|replace|fill|join|calculate)\b)",
+            r"\s+and\s+(?=(?:create|add|update|change|delete|drop|remove|rename|convert|cast|sort|order|filter|trim|clean|replace|fill|join|calculate|insert\s+(?!values?\b|these\s+values?\b)|set\s+(?!all\s+(?:rows|values)\s+to\b))\b)",
             p,
             flags=re.I,
         )

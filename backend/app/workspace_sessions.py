@@ -82,9 +82,9 @@ def _sanitize_table_name(name: str) -> str:
     return cleaned
 
 
-def create_session(datasets: list[dict]) -> dict[str, Any]:
+def create_session(datasets: list[dict], owner_token: str | None = None) -> dict[str, Any]:
     session_id = str(uuid.uuid4())
-    owner_token = str(uuid.uuid4())
+    token = owner_token or str(uuid.uuid4())
     now = utc_now()
     normalized = []
     for index, data in enumerate(datasets):
@@ -113,7 +113,7 @@ def create_session(datasets: list[dict]) -> dict[str, Any]:
                 """,
                 (
                     session_id,
-                    hash_token(owner_token),
+                    hash_token(token),
                     now,
                     now,
                     _encode(original),
@@ -125,7 +125,7 @@ def create_session(datasets: list[dict]) -> dict[str, Any]:
 
     return {
         "session_id": session_id,
-        "owner_token": owner_token,
+        "owner_token": token,
         "created_at": now,
         "original": original,
         "working": working,

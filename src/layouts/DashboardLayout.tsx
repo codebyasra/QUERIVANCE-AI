@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react'
 import { DemoBadge, Logo, ThemeToggle, ToastContainer } from '../components/common/ui'
+import { HelpAssistant } from '../components/common/HelpAssistant'
 import { useWorkspace } from '../context/WorkspaceContext'
 
 const appNav = [
@@ -368,6 +369,7 @@ export default function DashboardLayout() {
       )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      <HelpAssistant />
     </div>
   )
 }

@@ -1,38 +1,26 @@
 from contextlib import asynccontextmanager
+import io
 import os
+from datetime import datetime, timezone
+import uuid
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 import pandas as pd
-import io
-import uuid
-from datetime import datetime, timezone
+from pydantic import BaseModel
+
 from app.analytics import analyze_dataset, execute_sql, run_analyst_operation, run_query
-from app.nl_planner import plan_natural_language
-from app.sql_engine import serialize_dataframe
-from app.sql_security import classify_sql_statements, sanitize_sql_error, validate_sql_statements
-from app.workspace_sessions import (
-    apply_sandbox,
-    create_session,
-    discard_sandbox,
-    get_session,
-    init_workspace_db,
-    run_sandbox_sql,
-    sync_workspace_datasets,
-    undo_apply,
-)
-from app.project_store import (
-    create_project,
-    delete_project,
-    delete_project_resource,
-    execute_project_workflow,
-    list_projects,
-    list_workflow_runs,
-    get_project,
-    init_project_db,
-    save_project_resource,
-    update_project,
+from app.assistant_service import generate_assistant_reply
+from app.auth_store import (
+    authenticate_user,
+    init_auth_db,
+    register_user,
+    request_password_reset,
+    reset_user_password,
+    revoke_session_token,
+    update_user_profile,
+    verify_session_token,
 )
 from app.dataset_store import (
     delete_dataset,
@@ -44,9 +32,32 @@ from app.dataset_store import (
     save_workspace_state,
     sync_datasets,
 )
+from app.nl_planner import plan_natural_language
+from app.project_store import (
+    create_project,
+    delete_project,
+    delete_project_resource,
+    execute_project_workflow,
+    get_project,
+    init_project_db,
+    list_projects,
+    list_workflow_runs,
+    save_project_resource,
+    update_project,
+)
+from app.sql_engine import serialize_dataframe
+from app.sql_security import classify_sql_statements, sanitize_sql_error, validate_sql_statements
 from app.storage_config import prepare_storage
-from fastapi import Header
-from pydantic import BaseModel
+from app.workspace_sessions import (
+    apply_sandbox,
+    create_session,
+    discard_sandbox,
+    get_session,
+    init_workspace_db,
+    run_sandbox_sql,
+    sync_workspace_datasets,
+    undo_apply,
+)
 
 
 @asynccontextmanager
@@ -57,13 +68,12 @@ async def lifespan(_: FastAPI):
             for origin in os.environ.get("FRONTEND_ORIGINS", "").split(",")
             if origin.strip()
         ]
-        if not origins or any(
-            not origin.startswith("https://") for origin in origins
-        ):
+        if not origins or any(not origin.startswith("https://") for origin in origins):
             raise RuntimeError(
                 "FRONTEND_ORIGINS must contain the HTTPS origin of the deployed frontend."
             )
     prepare_storage()
+    init_auth_db()
     init_project_db()
     init_workspace_db()
     init_dataset_db()
@@ -97,6 +107,82 @@ app.add_middleware(
 )
 
 
+def _extract_bearer_token(request: Request, authorization: str | None) -> str | None:
+    if authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+    cookie_token = request.cookies.get("qv_auth_token")
+    return cookie_token.strip() if cookie_token else None
+
+
+def require_authenticated_user(
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    token = _extract_bearer_token(request, authorization)
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required. Please sign in.")
+    user = verify_session_token(token)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired or is invalid. Please sign in again.",
+        )
+    return user
+
+
+def optional_authenticated_user(
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict | None:
+    token = _extract_bearer_token(request, authorization)
+    if not token:
+        return None
+    return verify_session_token(token)
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+class RegisterRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    full_name: str | None = None
+    role: str | None = None
+    workspace_name: str | None = None
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str
+    token: str
+    new_password: str
+
+
+class AssistantChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class AssistantChatRequest(BaseModel):
+    messages: list[AssistantChatMessage]
+    current_route: str | None = None
+
+
 class AnalyticsRequest(BaseModel):
     rows: list[dict]
     question: str
@@ -105,9 +191,6 @@ class AnalyticsRequest(BaseModel):
 class SQLQueryRequest(BaseModel):
     rows: list[dict]
     sql: str
-    # Optional: the user's original natural-language question. When present,
-    # specific lookups ("display the first name where Cust_id is 2") are
-    # answered by the lookup logic instead of the client-supplied SQL.
     question: str | None = None
 
 
@@ -171,15 +254,15 @@ class ProjectResourceRequest(BaseModel):
     resource: dict
 
 
-class ProjectResourceDeleteRequest(BaseModel):
-    resource_type: str
-
+# ---------------------------------------------------------------------------
+# Public Endpoints
+# ---------------------------------------------------------------------------
 
 @app.get("/")
 def home():
     return {
         "message": "Welcome to Queryvance AI API",
-        "status": "running"
+        "status": "running",
     }
 
 
@@ -188,17 +271,126 @@ def health():
     return {
         "status": "healthy",
         "backend": "FastAPI",
-        "application": "Queryvance AI"
+        "application": "Queryvance AI",
     }
 
+
+@app.post("/api/auth/register")
+def api_register(request: RegisterRequest):
+    try:
+        return register_user(request.full_name, request.email, request.password)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/api/auth/login")
+def api_login(request: LoginRequest):
+    try:
+        return authenticate_user(request.email, request.password)
+    except PermissionError as error:
+        raise HTTPException(status_code=401, detail=str(error))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/api/auth/logout")
+def api_logout(
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    _user: dict = Depends(require_authenticated_user),
+):
+    token = _extract_bearer_token(request, authorization)
+    if token:
+        revoke_session_token(token)
+    return {"status": "logged_out"}
+
+
+@app.get("/api/auth/me")
+def api_me(current_user: dict = Depends(require_authenticated_user)):
+    return {
+        "user": {
+            "id": current_user["id"],
+            "full_name": current_user["full_name"],
+            "email": current_user["email"],
+            "role": current_user["role"],
+            "workspace_name": current_user["workspace_name"],
+            "created_at": current_user["created_at"],
+            "updated_at": current_user["updated_at"],
+        }
+    }
+
+
+@app.patch("/api/auth/me")
+def api_update_me(
+    request: ProfileUpdateRequest,
+    current_user: dict = Depends(require_authenticated_user),
+):
+    try:
+        updated = update_user_profile(
+            user_id=current_user["id"],
+            full_name=request.full_name,
+            role=request.role,
+            workspace_name=request.workspace_name,
+        )
+        return {"user": updated}
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except PermissionError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+
+
+@app.post("/api/auth/forgot-password")
+def api_forgot_password(request: ForgotPasswordRequest):
+    try:
+        return request_password_reset(request.email)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error))
+
+
+@app.post("/api/auth/reset-password")
+def api_reset_password(request: ResetPasswordRequest):
+    try:
+        return reset_user_password(request.email, request.token, request.new_password)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/api/assistant/chat")
+def api_assistant_chat(
+    request: AssistantChatRequest,
+    current_user: dict | None = Depends(optional_authenticated_user),
+):
+    if not request.messages or len(request.messages) > 12:
+        raise HTTPException(status_code=400, detail="Send between 1 and 12 chat messages.")
+    if any(message.role not in {"user", "assistant"} for message in request.messages):
+        raise HTTPException(status_code=400, detail="Chat messages must use user or assistant roles.")
+    if any(not message.content.strip() or len(message.content) > 4000 for message in request.messages):
+        raise HTTPException(status_code=400, detail="Each chat message must contain 1–4000 characters.")
+    if sum(len(message.content) for message in request.messages) > 16000:
+        raise HTTPException(status_code=400, detail="Chat history is too long. Start a new conversation.")
+    try:
+        return generate_assistant_reply(
+            messages=[{"role": m.role, "content": m.content} for m in request.messages[-12:]],
+            current_route=request.current_route,
+            is_authenticated=current_user is not None,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+# ---------------------------------------------------------------------------
+# Protected Project Endpoints (Owner-Isolated by Authenticated User)
+# ---------------------------------------------------------------------------
 
 @app.post("/api/projects")
 def api_create_project(
     request: ProjectCreateRequest,
-    x_project_owner_token: str | None = Header(default=None, alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return create_project(request.name, request.description, x_project_owner_token)
+        return create_project(request.name, request.description, current_user["owner_key"])
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
@@ -206,11 +398,9 @@ def api_create_project(
 
 
 @app.get("/api/projects")
-def api_list_projects(
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
-):
+def api_list_projects(current_user: dict = Depends(require_authenticated_user)):
     try:
-        return {"projects": list_projects(x_project_owner_token)}
+        return {"projects": list_projects(current_user["owner_key"])}
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
@@ -218,10 +408,10 @@ def api_list_projects(
 @app.get("/api/projects/{project_id}")
 def api_get_project(
     project_id: str,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return get_project(project_id, x_project_owner_token)
+        return get_project(project_id, current_user["owner_key"])
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
@@ -232,12 +422,12 @@ def api_get_project(
 def api_update_project(
     project_id: str,
     request: ProjectUpdateRequest,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
         return update_project(
             project_id,
-            x_project_owner_token,
+            current_user["owner_key"],
             name=request.name,
             description=request.description,
             archived=request.archived,
@@ -251,10 +441,10 @@ def api_update_project(
 @app.delete("/api/projects/{project_id}")
 def api_delete_project(
     project_id: str,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        delete_project(project_id, x_project_owner_token)
+        delete_project(project_id, current_user["owner_key"])
         return {"status": "deleted"}
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
@@ -266,12 +456,12 @@ def api_delete_project(
 def api_save_project_resource(
     project_id: str,
     request: ProjectResourceRequest,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
         return save_project_resource(
             project_id,
-            x_project_owner_token,
+            current_user["owner_key"],
             request.resource_type,
             request.resource,
         )
@@ -286,12 +476,12 @@ def api_delete_project_resource(
     project_id: str,
     resource_type: str,
     resource_id: str,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
         return delete_project_resource(
             project_id,
-            x_project_owner_token,
+            current_user["owner_key"],
             resource_type,
             resource_id,
         )
@@ -305,10 +495,10 @@ def api_delete_project_resource(
 def api_execute_project_workflow(
     project_id: str,
     workflow_id: str,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return execute_project_workflow(project_id, x_project_owner_token, workflow_id)
+        return execute_project_workflow(project_id, current_user["owner_key"], workflow_id)
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
@@ -318,18 +508,25 @@ def api_execute_project_workflow(
 @app.get("/api/projects/{project_id}/runs")
 def api_list_project_workflow_runs(
     project_id: str,
-    x_project_owner_token: str = Header(..., alias="X-Project-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return {"runs": list_workflow_runs(project_id, x_project_owner_token)}
+        return {"runs": list_workflow_runs(project_id, current_user["owner_key"])}
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
+# ---------------------------------------------------------------------------
+# Protected SQL Workspace & Sandbox Endpoints
+# ---------------------------------------------------------------------------
+
 @app.post("/api/sql/classify")
-def classify_sql(request: SQLClassifyRequest):
+def classify_sql(
+    request: SQLClassifyRequest,
+    _current_user: dict = Depends(require_authenticated_user),
+):
     try:
         infos = classify_sql_statements(request.sql)
         return {
@@ -351,7 +548,10 @@ def classify_sql(request: SQLClassifyRequest):
 
 
 @app.post("/api/sql/convert")
-def convert_natural_language_sql(request: SQLConversionRequest):
+def convert_natural_language_sql(
+    request: SQLConversionRequest,
+    _current_user: dict = Depends(require_authenticated_user),
+):
     if not request.instruction.strip():
         raise HTTPException(status_code=400, detail="Enter an instruction to convert.")
     try:
@@ -387,19 +587,25 @@ def convert_natural_language_sql(request: SQLConversionRequest):
 
 
 @app.post("/api/workspaces")
-def create_workspace(request: WorkspaceCreateRequest):
+def create_workspace(
+    request: WorkspaceCreateRequest,
+    current_user: dict = Depends(require_authenticated_user),
+):
     if len(request.datasets) > 100:
         raise HTTPException(status_code=400, detail="A workspace can contain at most 100 tables.")
     try:
-        return create_session(request.datasets)
+        return create_session(request.datasets, owner_token=current_user["owner_key"])
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
 @app.get("/api/workspaces/{session_id}")
-def read_workspace(session_id: str, x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token")):
+def read_workspace(
+    session_id: str,
+    current_user: dict = Depends(require_authenticated_user),
+):
     try:
-        return get_session(session_id, x_workspace_owner_token)
+        return get_session(session_id, current_user["owner_key"])
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
@@ -410,12 +616,12 @@ def read_workspace(session_id: str, x_workspace_owner_token: str = Header(..., a
 def query_workspace_sandbox(
     session_id: str,
     request: SandboxSQLRequest,
-    x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
         return run_sandbox_sql(
             session_id=session_id,
-            owner_token=x_workspace_owner_token,
+            owner_token=current_user["owner_key"],
             sql=request.sql,
             dataset_id=request.dataset_id,
             confirmed=request.confirmed,
@@ -429,10 +635,10 @@ def query_workspace_sandbox(
 @app.post("/api/workspaces/{session_id}/sandbox/discard")
 def discard_workspace_sandbox(
     session_id: str,
-    x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return discard_sandbox(session_id, x_workspace_owner_token)
+        return discard_sandbox(session_id, current_user["owner_key"])
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
@@ -442,10 +648,10 @@ def discard_workspace_sandbox(
 @app.post("/api/workspaces/{session_id}/apply")
 def apply_workspace_sandbox(
     session_id: str,
-    x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return apply_sandbox(session_id, x_workspace_owner_token)
+        return apply_sandbox(session_id, current_user["owner_key"])
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except Exception as error:
@@ -455,10 +661,10 @@ def apply_workspace_sandbox(
 @app.post("/api/workspaces/{session_id}/undo")
 def undo_workspace_apply(
     session_id: str,
-    x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        return undo_apply(session_id, x_workspace_owner_token)
+        return undo_apply(session_id, current_user["owner_key"])
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error))
     except ValueError as error:
@@ -471,12 +677,12 @@ def undo_workspace_apply(
 def sync_workspace_dataset_state(
     session_id: str,
     request: WorkspaceSyncRequest,
-    x_workspace_owner_token: str = Header(..., alias="X-Workspace-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
         return sync_workspace_datasets(
             session_id,
-            x_workspace_owner_token,
+            current_user["owner_key"],
             request.datasets,
         )
     except PermissionError as error:
@@ -485,12 +691,14 @@ def sync_workspace_dataset_state(
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
+# ---------------------------------------------------------------------------
+# Protected Dataset & Persistent Workspace State Endpoints
+# ---------------------------------------------------------------------------
+
 @app.get("/api/datasets")
-def api_list_datasets(
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
-):
+def api_list_datasets(current_user: dict = Depends(require_authenticated_user)):
     try:
-        return {"datasets": list_datasets(x_data_owner_token)}
+        return {"datasets": list_datasets(current_user["owner_key"])}
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
@@ -498,12 +706,12 @@ def api_list_datasets(
 @app.post("/api/datasets/sync")
 def api_sync_datasets(
     request: StoredDatasetSyncRequest,
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     if len(request.datasets) > 100:
         raise HTTPException(status_code=400, detail="A workspace can contain at most 100 datasets.")
     try:
-        return {"datasets": sync_datasets(request.datasets, x_data_owner_token)}
+        return {"datasets": sync_datasets(request.datasets, current_user["owner_key"])}
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
@@ -511,10 +719,10 @@ def api_sync_datasets(
 @app.delete("/api/datasets/{dataset_id}")
 def api_delete_dataset(
     dataset_id: str,
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        if not delete_dataset(dataset_id, x_data_owner_token):
+        if not delete_dataset(dataset_id, current_user["owner_key"]):
             raise HTTPException(status_code=404, detail="Dataset not found.")
         return {"status": "deleted"}
     except HTTPException:
@@ -526,10 +734,10 @@ def api_delete_dataset(
 @app.get("/api/datasets/{dataset_id}/file")
 def api_download_dataset_file(
     dataset_id: str,
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        stored_file = get_dataset_file(dataset_id, x_data_owner_token)
+        stored_file = get_dataset_file(dataset_id, current_user["owner_key"])
         if not stored_file:
             raise HTTPException(status_code=404, detail="Original dataset file not found.")
         path, filename = stored_file
@@ -541,11 +749,9 @@ def api_download_dataset_file(
 
 
 @app.get("/api/workspace/state")
-def api_get_workspace_state(
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
-):
+def api_get_workspace_state(current_user: dict = Depends(require_authenticated_user)):
     try:
-        return {"state": get_workspace_state(x_data_owner_token)}
+        return {"state": get_workspace_state(current_user["owner_key"])}
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
@@ -553,10 +759,10 @@ def api_get_workspace_state(
 @app.put("/api/workspace/state")
 def api_save_workspace_state(
     request: WorkspaceStateRequest,
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     try:
-        save_workspace_state(x_data_owner_token, request.state)
+        save_workspace_state(current_user["owner_key"], request.state)
         return {"status": "saved"}
     except Exception as error:
         raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
@@ -565,7 +771,7 @@ def api_save_workspace_state(
 @app.post("/api/datasets/upload")
 async def upload_dataset(
     file: UploadFile = File(...),
-    x_data_owner_token: str = Header(..., alias="X-Data-Owner-Token"),
+    current_user: dict = Depends(require_authenticated_user),
 ):
     filename = file.filename or "dataset"
     extension = filename.lower().rsplit(".", 1)[-1]
@@ -573,7 +779,7 @@ async def upload_dataset(
     if extension not in ["csv", "xlsx", "xls"]:
         raise HTTPException(
             status_code=400,
-            detail="Only CSV, XLS and XLSX files are supported."
+            detail="Only CSV, XLS and XLSX files are supported.",
         )
 
     try:
@@ -600,7 +806,7 @@ async def upload_dataset(
         if not sheets:
             raise HTTPException(
                 status_code=400,
-                detail="The uploaded file contains no worksheets."
+                detail="The uploaded file contains no worksheets.",
             )
 
         sheet_names = list(sheets.keys())
@@ -618,7 +824,7 @@ async def upload_dataset(
         }
         stored = save_dataset(
             dataset,
-            x_data_owner_token,
+            current_user["owner_key"],
             file_content=content,
             source_filename=filename,
         )
@@ -629,45 +835,39 @@ async def upload_dataset(
     except Exception as error:
         raise HTTPException(
             status_code=400,
-            detail=f"Could not process file: {sanitize_sql_error(error)}"
+            detail=f"Could not process file: {sanitize_sql_error(error)}",
         )
     finally:
         await file.close()
 
 
 @app.post("/api/datasets/analyze")
-def analyze_data(request: AnalyticsRequest):
+def analyze_data(
+    request: AnalyticsRequest,
+    _current_user: dict = Depends(require_authenticated_user),
+):
     try:
-        return analyze_dataset(
-            request.rows,
-            request.question
-        )
+        return analyze_dataset(request.rows, request.question)
     except Exception as error:
-        raise HTTPException(
-            status_code=400,
-            detail=sanitize_sql_error(error)
-        )
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
 @app.post("/api/datasets/query")
-def run_sql_query(request: SQLQueryRequest):
+def run_sql_query(
+    request: SQLQueryRequest,
+    _current_user: dict = Depends(require_authenticated_user),
+):
     try:
-        # Real SQL still goes straight to execute_sql(); lookup questions are
-        # intercepted first (see analytics.run_query).
-        return run_query(
-            request.rows,
-            request.sql,
-            request.question
-        )
+        return run_query(request.rows, request.sql, request.question)
     except Exception as error:
-        raise HTTPException(
-            status_code=400,
-            detail=sanitize_sql_error(error)
-        )
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))
 
 
 @app.post("/api/datasets/analyst")
-def run_data_analyst(request: AnalystRequest):
+def run_data_analyst(
+    request: AnalystRequest,
+    _current_user: dict = Depends(require_authenticated_user),
+):
     try:
         return run_analyst_operation(
             rows=request.rows,
@@ -681,7 +881,4 @@ def run_data_analyst(request: AnalystRequest):
             analysis_only=True,
         )
     except Exception as error:
-        raise HTTPException(
-            status_code=400,
-            detail=sanitize_sql_error(error)
-        )
+        raise HTTPException(status_code=400, detail=sanitize_sql_error(error))

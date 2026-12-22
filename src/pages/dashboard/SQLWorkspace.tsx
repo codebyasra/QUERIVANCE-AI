@@ -16,6 +16,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
+import { SQLBuilderPanel } from '../../components/sql/SQLBuilderPanel'
 import { useWorkspace } from '../../context/WorkspaceContext'
 import {
   classifySQL,
@@ -445,6 +446,17 @@ export default function SQLWorkspace() {
               </button>
             </div>
           </div>
+
+          <SQLBuilderPanel
+            tables={layerDatasets}
+            selectedTable={selectedTable}
+            onUseSQL={generatedSQL => {
+              replaceEditorText(generatedSQL)
+              setResult(null)
+              setError('')
+              setStatus('Review the generated SQL, then run it in Sandbox.')
+            }}
+          />
 
           <div className="card p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

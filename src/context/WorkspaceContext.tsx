@@ -9,6 +9,8 @@ import {
 } from '../data/sampleData'
 import { generateInsights } from '../services/data-processing/analytics'
 import { storage } from '../services/storage/storage'
+import { AuthUser } from '../services/api'
+import { useAuth } from './AuthContext'
 import {
   applyWorkspaceSandbox,
   createWorkspace,
@@ -143,8 +145,14 @@ function findNextGridSlot(widgets: DashboardWidget[], w: number, h: number, cols
   return { x: 0, y: maxY }
 }
 
-function initialWorkspace(): PersistedWorkspace {
-  const saved = storage.get<Partial<PersistedWorkspace> | null>(STORAGE_KEY, null)
+function storageKeyForUser(userId?: string | null): string {
+  return userId ? `${STORAGE_KEY}_${userId}` : `${STORAGE_KEY}_public`
+}
+
+function initialWorkspace(authUser?: AuthUser | null): PersistedWorkspace {
+  const saved = authUser
+    ? storage.get<Partial<PersistedWorkspace> | null>(storageKeyForUser(authUser.id), null)
+    : null
   const datasets = saved?.datasets?.length ? saved.datasets : SAMPLE_DATASETS
   const rawWidgets = saved?.widgets ?? SAMPLE_WIDGETS
   const widgets =
@@ -171,6 +179,14 @@ function initialWorkspace(): PersistedWorkspace {
         })
       : rawReports
 
+  const baseProfile = saved?.profile ? { ...DEFAULT_PROFILE, ...saved.profile } : { ...DEFAULT_PROFILE }
+  if (authUser) {
+    baseProfile.name = authUser.full_name
+    baseProfile.email = authUser.email
+    baseProfile.role = authUser.role || baseProfile.role
+    baseProfile.workspaceName = authUser.workspace_name || baseProfile.workspaceName
+  }
+
   return {
     datasets,
     activeDatasetId:
@@ -185,7 +201,7 @@ function initialWorkspace(): PersistedWorkspace {
     reportVersion: CURRENT_REPORT_VERSION,
     pinnedInsightIds: saved?.pinnedInsightIds ?? [],
     dismissedInsightIds: saved?.dismissedInsightIds ?? [],
-    profile: saved?.profile ? { ...DEFAULT_PROFILE, ...saved.profile } : DEFAULT_PROFILE,
+    profile: baseProfile,
     activity: saved?.activity ?? [
       {
         id: 'act-init-1',
@@ -287,27 +303,29 @@ interface WorkspaceContextValue extends PersistedWorkspace {
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null)
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<PersistedWorkspace>(initialWorkspace)
+  const { user, authReady, isAuthenticated } = useAuth()
+  const [state, setState] = useState<PersistedWorkspace>(() => initialWorkspace(user))
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [serverSession, setServerSession] = useState<WorkspaceSession | null>(null)
   const [serverSessionReady, setServerSessionReady] = useState(false)
   const [persistentStorageReady, setPersistentStorageReady] = useState(false)
   const sessionCreationRef = useRef<Promise<WorkspaceSession> | null>(null)
   const sessionRef = useRef<{ id: string; token: string } | null>(null)
-  const initialDatasetsRef = useRef(state.datasets)
+  const activeUserIdRef = useRef<string | null>(user?.id ?? null)
   const syncServerDatasetsRef = useRef<
     ((datasets?: Dataset[]) => Promise<WorkspaceSession | null>) | null
   >(null)
 
   useEffect(() => {
-    // Strip heavy undo history beyond 5 steps before persisting
+    if (!user?.id) return
+    // Strip heavy undo history beyond 5 steps before persisting per authenticated user
     const compactDatasets = state.datasets.map(d => ({
       ...d,
       history: d.history?.slice(-5),
       future: d.future?.slice(-5),
     }))
-    storage.set(STORAGE_KEY, { ...state, datasets: compactDatasets })
-  }, [state])
+    storage.set(storageKeyForUser(user.id), { ...state, datasets: compactDatasets })
+  }, [state, user?.id])
 
   const dismissToast = useCallback((id: string) => {
     setToasts(prev => prev.filter(t => t.id !== id))
@@ -322,7 +340,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    if (!persistentStorageReady) return
+    if (!persistentStorageReady || !isAuthenticated || !user) return
     const timer = window.setTimeout(() => {
       const { datasets: _datasets, ...metadata } = state
       void savePersistentWorkspaceState(metadata).catch(error => {
@@ -330,7 +348,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       })
     }, 400)
     return () => window.clearTimeout(timer)
-  }, [notify, persistentStorageReady, state])
+  }, [isAuthenticated, notify, persistentStorageReady, state, user])
 
   const replaceDatasetsFromServer = useCallback((datasets: WorkspaceDataset[]) => {
     setState(prev => {
@@ -428,8 +446,28 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false
 
+    const currentUserId = user?.id ?? null
+    if (activeUserIdRef.current !== currentUserId) {
+      activeUserIdRef.current = currentUserId
+      sessionRef.current = null
+      sessionCreationRef.current = null
+      setServerSession(null)
+      setServerSessionReady(false)
+      setPersistentStorageReady(false)
+      setState(initialWorkspace(user))
+    }
+
+    if (!authReady || !isAuthenticated || !user) {
+      setPersistentStorageReady(false)
+      setServerSession(null)
+      setServerSessionReady(false)
+      return () => {
+        cancelled = true
+      }
+    }
+
     const restorePersistentWorkspace = async () => {
-      const localDatasets = initialDatasetsRef.current
+      const localInit = initialWorkspace(user)
       let storedDatasets: WorkspaceDataset[] = []
       let storedState: Record<string, unknown> | null = null
       try {
@@ -446,13 +484,35 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (cancelled) return
       if (storedState) {
         const patch = workspaceStatePatch(storedState)
-        setState(previous => ({ ...previous, ...patch, datasets: previous.datasets }))
+        setState(previous => ({
+          ...previous,
+          ...patch,
+          datasets: previous.datasets,
+          profile: {
+            ...(patch.profile ?? previous.profile),
+            name: user.full_name,
+            email: user.email,
+            role: patch.profile?.role || user.role,
+            workspaceName: patch.profile?.workspaceName || user.workspace_name,
+          },
+        }))
         if (Array.isArray(storedState.sql_saved_queries)) {
           localStorage.setItem('qv_saved_sql_queries', JSON.stringify(storedState.sql_saved_queries))
         }
         if (Array.isArray(storedState.sql_history)) {
           localStorage.setItem('qv_sql_history', JSON.stringify(storedState.sql_history))
         }
+      } else {
+        setState(previous => ({
+          ...previous,
+          profile: {
+            ...previous.profile,
+            name: user.full_name,
+            email: user.email,
+            role: user.role || previous.profile.role,
+            workspaceName: user.workspace_name || previous.profile.workspaceName,
+          },
+        }))
       }
 
       if (storedDatasets.length) replaceDatasetsFromServer(storedDatasets)
@@ -471,7 +531,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         ? storedDatasets
         : session.working.length
           ? session.working
-          : localDatasets.map(toWorkspaceDataset)
+          : localInit.datasets.map(toWorkspaceDataset)
 
       try {
         if (!storedDatasets.length) await syncStoredDatasets(source)
@@ -489,7 +549,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [authReady, ensureServerSession, isAuthenticated, notify, replaceDatasetsFromServer, user])
 
   const applyServerSandbox = useCallback(async (): Promise<WorkspaceSession | null> => {
     const credentials = sessionRef.current

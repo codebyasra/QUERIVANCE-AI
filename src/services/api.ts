@@ -1,5 +1,206 @@
 import { API_BASE_URL } from '../config/app'
 
+const AUTH_TOKEN_KEY = 'qv_auth_token'
+let unauthorizedHandler: (() => void) | null = null
+
+export function getAuthToken(): string {
+  return localStorage.getItem(AUTH_TOKEN_KEY)?.trim() ?? ''
+}
+
+export function setAuthToken(token: string): void {
+  const cleaned = token.trim()
+  if (cleaned) {
+    localStorage.setItem(AUTH_TOKEN_KEY, cleaned)
+  } else {
+    localStorage.removeItem(AUTH_TOKEN_KEY)
+  }
+}
+
+export function clearAuthToken(): void {
+  localStorage.removeItem(AUTH_TOKEN_KEY)
+}
+
+export function registerAuthUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers)
+  const token = getAuthToken()
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers,
+    credentials: 'include',
+  })
+  if (response.status === 401 && token && !path.startsWith('/api/auth/login')) {
+    unauthorizedHandler?.()
+  }
+  return response
+}
+
+async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+  const error = await response.json().catch(() => ({}))
+  const detail = error.detail
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (detail) return JSON.stringify(detail)
+  return fallback
+}
+
+// ---------------------------------------------------------------------------
+// Authentication & Account API
+// ---------------------------------------------------------------------------
+
+export interface AuthUser {
+  id: string
+  full_name: string
+  email: string
+  role: string
+  workspace_name: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AuthSessionResponse {
+  user: AuthUser
+  access_token: string
+  token_type: string
+  expires_at: string
+}
+
+export async function registerAccount(
+  fullName: string,
+  email: string,
+  password: string
+): Promise<AuthSessionResponse> {
+  const response = await apiFetch('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ full_name: fullName, email, password }),
+  })
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Could not create account'))
+  }
+  return response.json() as Promise<AuthSessionResponse>
+}
+
+export async function loginAccount(
+  email: string,
+  password: string
+): Promise<AuthSessionResponse> {
+  const response = await apiFetch('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  })
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Invalid email or password'))
+  }
+  return response.json() as Promise<AuthSessionResponse>
+}
+
+export async function logoutAccount(): Promise<void> {
+  const token = getAuthToken()
+  if (!token) return
+  const response = await apiFetch('/api/auth/logout', {
+    method: 'POST',
+    body: '{}',
+  })
+  if (!response.ok && response.status !== 401) {
+    throw new Error(await readErrorMessage(response, 'Logout failed'))
+  }
+}
+
+export async function fetchCurrentUser(): Promise<{ user: AuthUser }> {
+  const response = await apiFetch('/api/auth/me')
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Session verification failed'))
+  }
+  return response.json() as Promise<{ user: AuthUser }>
+}
+
+export async function updateAccountProfile(patch: {
+  full_name?: string
+  role?: string
+  workspace_name?: string
+}): Promise<{ user: AuthUser }> {
+  const response = await apiFetch('/api/auth/me', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Could not update account profile'))
+  }
+  return response.json() as Promise<{ user: AuthUser }>
+}
+
+export async function requestPasswordReset(email: string): Promise<{
+  status: string
+  message: string
+  expires_in_minutes: number
+  reset_token?: string
+}> {
+  const response = await apiFetch('/api/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  })
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Password reset request failed'))
+  }
+  return response.json()
+}
+
+export async function confirmPasswordReset(
+  email: string,
+  token: string,
+  newPassword: string
+): Promise<{ status: string; message: string }> {
+  const response = await apiFetch('/api/auth/reset-password', {
+    method: 'POST',
+    body: JSON.stringify({ email, token, new_password: newPassword }),
+  })
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Could not reset password'))
+  }
+  return response.json()
+}
+
+// ---------------------------------------------------------------------------
+// AI Website Assistant API
+// ---------------------------------------------------------------------------
+
+export interface AssistantMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface AssistantChatResponse {
+  status: string
+  reply: string
+  suggested_routes?: { label: string; to: string }[]
+}
+
+export async function sendAssistantMessage(
+  messages: AssistantMessage[],
+  currentRoute?: string
+): Promise<AssistantChatResponse> {
+  const response = await apiFetch('/api/assistant/chat', {
+    method: 'POST',
+    body: JSON.stringify({ messages, current_route: currentRoute }),
+  })
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, 'Assistant request failed'))
+  }
+  return response.json() as Promise<AssistantChatResponse>
+}
+
+// ---------------------------------------------------------------------------
+// Existing Workspace, Dataset, SQL & Project APIs (Authenticated)
+// ---------------------------------------------------------------------------
+
 export interface WorkspaceDataset {
   id: string
   name: string
@@ -74,14 +275,12 @@ export interface SQLStatementClassification {
 }
 
 export async function classifySQL(sql: string): Promise<{ status: string; statements: SQLStatementClassification[] }> {
-  const response = await fetch(`${API_BASE_URL}/api/sql/classify`, {
+  const response = await apiFetch('/api/sql/classify', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sql }),
   })
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'SQL classification failed')
+    throw new Error(await readErrorMessage(response, 'SQL classification failed'))
   }
   return response.json()
 }
@@ -118,15 +317,13 @@ export interface SQLConversionResponse {
 export async function convertNaturalLanguageToSQL(
   payload: SQLConversionPayload
 ): Promise<SQLConversionResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/sql/convert`, {
+  const response = await apiFetch('/api/sql/convert', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   })
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'Could not convert the instruction to SQL')
+    throw new Error(await readErrorMessage(response, 'Could not convert the instruction to SQL'))
   }
 
   return response.json() as Promise<SQLConversionResponse>
@@ -167,7 +364,7 @@ export interface AnalystResponse {
 }
 
 export async function checkBackend() {
-  const response = await fetch(`${API_BASE_URL}/api/health`)
+  const response = await apiFetch('/api/health')
   if (!response.ok) {
     throw new Error('Backend connection failed')
   }
@@ -178,15 +375,14 @@ export async function uploadDataset(file: File) {
   const formData = new FormData()
   formData.append('file', file)
 
-  const response = await fetch(`${API_BASE_URL}/api/datasets/upload`, {
+  const response = await apiFetch('/api/datasets/upload', {
     method: 'POST',
     headers: { 'X-Data-Owner-Token': getPersistentOwnerToken() },
     body: formData,
   })
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'Dataset upload failed')
+    throw new Error(await readErrorMessage(response, 'Dataset upload failed'))
   }
 
   return response.json()
@@ -223,13 +419,9 @@ async function persistentDataRequest<T>(
 ): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('X-Data-Owner-Token', getPersistentOwnerToken())
-  if (init.body && !(init.body instanceof FormData)) {
-    headers.set('Content-Type', 'application/json')
-  }
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  const response = await apiFetch(path, { ...init, headers })
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'Persistent workspace storage request failed')
+    throw new Error(await readErrorMessage(response, 'Persistent workspace storage request failed'))
   }
   return response.json() as Promise<T>
 }
@@ -267,17 +459,13 @@ export async function executeDatasetQuery(
   sql: string,
   question?: string
 ) {
-  const response = await fetch(`${API_BASE_URL}/api/datasets/query`, {
+  const response = await apiFetch('/api/datasets/query', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
     body: JSON.stringify(question ? { rows, sql, question } : { rows, sql }),
   })
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'SQL query failed')
+    throw new Error(await readErrorMessage(response, 'SQL query failed'))
   }
 
   return response.json() as Promise<{
@@ -293,17 +481,13 @@ export async function executeDatasetQuery(
 }
 
 export async function runAnalystOperation(payload: AnalystPayload): Promise<AnalystResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/datasets/analyst`, {
+  const response = await apiFetch('/api/datasets/analyst', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
     body: JSON.stringify(payload),
   })
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'Analyst operation failed')
+    throw new Error(await readErrorMessage(response, 'Analyst operation failed'))
   }
 
   return response.json() as Promise<AnalystResponse>
@@ -315,12 +499,10 @@ async function workspaceRequest<T>(
   init: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(init.headers)
-  headers.set('Content-Type', 'application/json')
   if (ownerToken) headers.set('X-Workspace-Owner-Token', ownerToken)
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  const response = await apiFetch(path, { ...init, headers })
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    throw new Error(error.detail || 'Workspace operation failed')
+    throw new Error(await readErrorMessage(response, 'Workspace operation failed'))
   }
   return response.json() as Promise<T>
 }
@@ -395,19 +577,10 @@ export async function projectRequest<T>(
   init: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(init.headers)
-  headers.set('Content-Type', 'application/json')
   if (ownerToken) headers.set('X-Project-Owner-Token', ownerToken)
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  const response = await apiFetch(path, { ...init, headers })
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}))
-    const detail = error.detail
-    throw new Error(
-      typeof detail === 'string'
-        ? detail
-        : detail
-          ? JSON.stringify(detail)
-          : 'Project operation failed'
-    )
+    throw new Error(await readErrorMessage(response, 'Project operation failed'))
   }
   return response.json() as Promise<T>
 }

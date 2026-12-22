@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
-import { ArrowRight, Menu, MessageCircle, X } from 'lucide-react'
+import { Link, NavLink, Outlet } from 'react-router-dom'
+import { ArrowRight, Menu, X } from 'lucide-react'
 import { Logo, ThemeToggle } from '../components/common/ui'
+import { HelpAssistant } from '../components/common/HelpAssistant'
 
 const links = [
   ['/', 'Home'],
@@ -10,69 +11,6 @@ const links = [
   ['/app/overview', 'Dashboard'],
   ['/signin', 'Sign In'],
 ]
-
-function HelpAssistant() {
-  const [open, setOpen] = useState(false)
-  const go = useNavigate()
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
-
-  return (
-    <div className="fixed bottom-4 right-4 z-40 sm:bottom-5 sm:right-5">
-      {open && (
-        <div className="card mb-3 w-[calc(100vw-2rem)] max-w-xs p-4 shadow-xl">
-          <div className="flex items-center justify-between">
-            <p className="font-bold">Quick navigation</p>
-            <button
-              onClick={() => setOpen(false)}
-              aria-label="Close help"
-              className="rounded-lg p-1 text-muted hover:bg-elev hover:text-ink"
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <p className="mb-3 mt-1 text-xs text-muted">
-            Jump to a product overview or launch the interactive workspace.
-          </p>
-          <div className="space-y-1">
-            {[
-              ['/features', 'Explore platform features'],
-              ['/solutions', 'Browse industry solutions'],
-              ['/app/datasets', 'Upload a CSV / Excel dataset'],
-              ['/app/workspace', 'Open Dashboard Workspace'],
-              ['/signin', 'Sign in to demo workspace'],
-            ].map(([to, label]) => (
-              <button
-                key={to}
-                onClick={() => {
-                  go(to)
-                  setOpen(false)
-                }}
-                className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-sm transition hover:bg-elev"
-              >
-                <span>{label}</span>
-                <ArrowRight size={14} className="text-brand" />
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-      <button
-        onClick={() => setOpen(o => !o)}
-        aria-label="Website help"
-        className="ml-auto flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-r from-indigo-600 to-cyan-500 text-white shadow-lg transition hover:scale-105"
-      >
-        {open ? <X size={20} /> : <MessageCircle size={20} />}
-      </button>
-    </div>
-  )
-}
 
 export default function PublicLayout() {
   const [m, setM] = useState(false)

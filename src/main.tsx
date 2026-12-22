@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import { AuthProvider } from './context/AuthContext'
 import './index.css'
 
 const PROJECT_TOKEN_KEY = 'qv_project_owner_token'
@@ -49,7 +50,9 @@ if (!redirectProjectOwnerTokenToCanonicalHost()) {
   restoreProjectOwnerToken()
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
-      <App />
+      <AuthProvider>
+        <App />
+      </AuthProvider>
     </React.StrictMode>
   )
 }

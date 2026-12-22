@@ -11,6 +11,7 @@ UPLOAD_DIR = Path(
 PROJECT_DB_PATH = DATA_DIR / ".project_workspace.sqlite3"
 WORKSPACE_DB_PATH = DATA_DIR / ".workspace_sessions.sqlite3"
 DATASET_DB_PATH = DATA_DIR / ".queryvance_data.sqlite3"
+AUTH_DB_PATH = DATA_DIR / ".auth_users.sqlite3"
 
 
 def prepare_storage() -> None:
@@ -38,6 +39,7 @@ def prepare_storage() -> None:
         ".project_workspace.sqlite3",
         ".workspace_sessions.sqlite3",
         ".queryvance_data.sqlite3",
+        ".auth_users.sqlite3",
     ):
         source = BACKEND_DIR / filename
         destination = DATA_DIR / filename
