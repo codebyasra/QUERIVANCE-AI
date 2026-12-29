@@ -33,11 +33,19 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers,
-    credentials: 'include',
-  })
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      headers,
+      credentials: 'include',
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(
+      `Cannot reach the Queryvance backend at ${API_BASE_URL} (${message}). Ensure the FastAPI server is running and VITE_API_BASE_URL / CORS FRONTEND_ORIGINS are configured correctly.`
+    )
+  }
   if (response.status === 401 && token && !path.startsWith('/api/auth/login')) {
     unauthorizedHandler?.()
   }
@@ -45,11 +53,18 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
 }
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
-  const error = await response.json().catch(() => ({}))
-  const detail = error.detail
-  if (typeof detail === 'string' && detail.trim()) return detail
-  if (detail) return JSON.stringify(detail)
-  return fallback
+  const raw = await response.text().catch(() => '')
+  if (raw) {
+    try {
+      const error = JSON.parse(raw)
+      const detail = error.detail
+      if (typeof detail === 'string' && detail.trim()) return detail
+      if (detail) return JSON.stringify(detail)
+    } catch {
+      // Non-JSON response (e.g., 502/503 proxy HTML)
+    }
+  }
+  return response.status ? `${fallback} (HTTP ${response.status})` : fallback
 }
 
 // ---------------------------------------------------------------------------

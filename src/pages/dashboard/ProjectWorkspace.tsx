@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { ChartRenderer } from '../../components/common/ChartRenderer'
 import { computeKPI, formatNumber } from '../../services/data-processing/analytics'
+import { useAuth } from '../../context/AuthContext'
 import { useWorkspace } from '../../context/WorkspaceContext'
 import { AggregationType } from '../../types/workspace'
 import {
@@ -94,6 +95,7 @@ function getProjectResourceCounts(project: ProjectRecord) {
 }
 
 export default function ProjectWorkspace() {
+  const { user } = useAuth()
   const { datasets, charts, reports, activeDataset, notify } = useWorkspace()
   const [ownerToken, setOwnerToken] = useState(getStoredProjectToken)
   const [projects, setProjects] = useState<ProjectRecord[]>([])
@@ -172,7 +174,8 @@ export default function ProjectWorkspace() {
       setProjects([])
       setProject(null)
       if (receivedEmptyList) {
-        setProjectLoadError('No projects are linked to the saved project owner tokens.')
+        setProjectLoadError('')
+        return true
       } else {
         throw lastError instanceof Error ? lastError : new Error('Project API request failed.')
       }
@@ -191,7 +194,7 @@ export default function ProjectWorkspace() {
 
   useEffect(() => {
     void refreshProjects(ownerToken)
-  }, [ownerToken])
+  }, [ownerToken, user?.id])
 
   useEffect(() => {
     if (!selectedId || !ownerToken) {

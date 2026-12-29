@@ -220,14 +220,14 @@ def _extract_sql_snippet(text: str) -> str | None:
     for line in text.splitlines():
         s = line.strip()
         if re.match(
-            r"^(?:select|with|create|alter|update|delete|insert|drop|truncate)\b",
+            r"^(?:select\s+.+\bfrom\b|with\s+[A-Za-z_\"][A-Za-z0-9_\"]*\s*(?:\([^)]*\))?\s*as\s*\(|create\s+(?:table|view|index)\b|alter\s+table\b|update\s+[A-Za-z_\"][A-Za-z0-9_\"]*\s+set\b|delete\s+from\b|insert\s+into\b|drop\s+(?:table|view|index)\b|truncate\s+)",
             s,
             re.I,
         ):
             return s.rstrip(";")
 
     m_inline = re.search(
-        r"\b((?:SELECT|WITH|UPDATE|DELETE\s+FROM|INSERT\s+INTO|ALTER\s+TABLE|CREATE\s+TABLE)\b[^?\n]+)",
+        r"\b((?:SELECT\s+.+?\bFROM\b|WITH\s+[A-Za-z_\"][A-Za-z0-9_\"]*\s*(?:\([^)]*\))?\s*AS\s*\(|UPDATE\s+[A-Za-z_\"][A-Za-z0-9_\"]*\s+SET\b|DELETE\s+FROM\b|INSERT\s+INTO\b|ALTER\s+TABLE\b|CREATE\s+(?:TABLE|VIEW|INDEX)\b)[^?\n]+)",
         text,
         re.I,
     )
@@ -260,8 +260,8 @@ def _diagnose_sql_issue(text: str, sql_snippet: str | None) -> str:
                         "Your SQL syntax passes statement validation and is classified as a mutating operation "
                         "(use **SQL Workspace** `/app/sql` to run it safely in the Sandbox layer)."
                     )
-        except ValueError as exc:
-            confirmed.append(f"Confirmed SQL validation issue: {sanitize_sql_error(exc)}")
+        except Exception as exc:
+            confirmed.append(f"Confirmed SQL validation/parser issue: {sanitize_sql_error(exc)}")
 
         # Check read-only validation error if user mentioned Data Analyst
         if "read-only" in lower or "data analyst" in lower:

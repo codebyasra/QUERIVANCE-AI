@@ -3,17 +3,18 @@ import { Link, NavLink, Outlet } from 'react-router-dom'
 import { ArrowRight, Menu, X } from 'lucide-react'
 import { Logo, ThemeToggle } from '../components/common/ui'
 import { HelpAssistant } from '../components/common/HelpAssistant'
+import { useAuth } from '../context/AuthContext'
 
 const links = [
   ['/', 'Home'],
   ['/features', 'Features'],
   ['/solutions', 'Solutions'],
-  ['/app/overview', 'Dashboard'],
   ['/signin', 'Sign In'],
 ]
 
 export default function PublicLayout() {
   const [m, setM] = useState(false)
+  const { isAuthenticated } = useAuth()
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -52,19 +53,35 @@ export default function PublicLayout() {
                 {l}
               </NavLink>
             ))}
-            <Link
-              to="/app/overview"
-              onClick={() => setM(false)}
-              className="btn-primary mt-2 w-full sm:hidden"
-            >
-              Open App <ArrowRight size={15} />
-            </Link>
+            {isAuthenticated ? (
+              <Link
+                to="/app/overview"
+                onClick={() => setM(false)}
+                className="btn-primary mt-2 w-full sm:hidden"
+              >
+                Open App <ArrowRight size={15} />
+              </Link>
+            ) : (
+              <Link
+                to="/signup"
+                onClick={() => setM(false)}
+                className="btn-primary mt-2 w-full sm:hidden"
+              >
+                Get Started <ArrowRight size={15} />
+              </Link>
+            )}
           </nav>
           <div className="flex items-center gap-2">
             <ThemeToggle />
-            <Link to="/app/overview" className="btn-primary hidden sm:inline-flex">
-              Open App <ArrowRight size={15} />
-            </Link>
+            {isAuthenticated ? (
+              <Link to="/app/overview" className="btn-primary hidden sm:inline-flex">
+                Open App <ArrowRight size={15} />
+              </Link>
+            ) : (
+              <Link to="/signup" className="btn-primary hidden sm:inline-flex">
+                Get Started <ArrowRight size={15} />
+              </Link>
+            )}
             <button
               className="rounded-xl border border-line bg-surface p-2 hover:bg-elev md:hidden"
               onClick={() => setM(!m)}

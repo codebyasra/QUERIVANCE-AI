@@ -1,10 +1,13 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.test_helpers import create_auth_headers
 
 
 def test_phase2_workspace_sessions():
     client = TestClient(app)
+    headers = create_auth_headers(client)
+    other_headers = create_auth_headers(client)
     customers = {
         "id": "customers",
         "name": "customers.csv",
@@ -26,13 +29,12 @@ def test_phase2_workspace_sessions():
 
     created = client.post(
         "/api/workspaces",
+        headers=headers,
         json={"datasets": [customers, orders]},
     )
     assert created.status_code == 200, created.text
     session = created.json()
     session_id = session["session_id"]
-    owner_token = session["owner_token"]
-    headers = {"X-Workspace-Owner-Token": owner_token}
 
     fetched = client.get(f"/api/workspaces/{session_id}", headers=headers)
     assert fetched.status_code == 200
@@ -42,7 +44,7 @@ def test_phase2_workspace_sessions():
 
     denied = client.get(
         f"/api/workspaces/{session_id}",
-        headers={"X-Workspace-Owner-Token": "wrong-owner-token"},
+        headers=other_headers,
     )
     assert denied.status_code == 403
 

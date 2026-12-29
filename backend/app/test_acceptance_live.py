@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.test_helpers import create_auth_headers
 
 
 client = TestClient(app)
@@ -27,26 +28,26 @@ orders = {
 }
 
 
-def post_workspace_sql(session_id, token, sql, dataset_id="customers", confirmed=False):
+def post_workspace_sql(session_id, headers, sql, dataset_id="customers", confirmed=False):
     return client.post(
         f"/api/workspaces/{session_id}/sandbox/query",
-        headers={"X-Workspace-Owner-Token": token},
+        headers=headers,
         json={"sql": sql, "dataset_id": dataset_id, "confirmed": confirmed},
     )
 
 
 def test_acceptance():
-    created = client.post("/api/workspaces", json={"datasets": [customers, orders]})
+    headers = create_auth_headers(client)
+    other_headers = create_auth_headers(client)
+    created = client.post("/api/workspaces", headers=headers, json={"datasets": [customers, orders]})
     assert created.status_code == 200
     sid = created.json()["session_id"]
-    token = created.json()["owner_token"]
-    headers = {"X-Workspace-Owner-Token": token}
 
     fetched = client.get(f"/api/workspaces/{sid}", headers=headers)
     assert fetched.status_code == 200
     assert fetched.json()["original"][0]["columns"][0] == "customer_id"
 
-    denied = client.get(f"/api/workspaces/{sid}", headers={"X-Workspace-Owner-Token": "wrong"})
+    denied = client.get(f"/api/workspaces/{sid}", headers=other_headers)
     assert denied.status_code == 403
 
     queries = [
@@ -58,36 +59,36 @@ def test_acceptance():
         "SELECT customer_name, spend, ROW_NUMBER() OVER (ORDER BY spend DESC) AS rn FROM dataset",
     ]
     for sql in queries:
-        response = post_workspace_sql(sid, token, sql)
+        response = post_workspace_sql(sid, headers, sql)
         assert response.status_code == 200, (sql, response.text)
 
     insert_response = post_workspace_sql(
-        sid, token,
+        sid, headers,
         "INSERT INTO dataset VALUES (5, 'Sam', 'Mumbai', 800, 'active')",
     )
     assert insert_response.status_code == 200
 
     update_preview = post_workspace_sql(
-        sid, token,
+        sid, headers,
         "UPDATE dataset SET spend = spend + 100 WHERE status = 'active'",
     )
     assert update_preview.status_code == 200
     assert update_preview.json()["confirmation_required"] is True
     update_confirmed = post_workspace_sql(
-        sid, token,
+        sid, headers,
         "UPDATE dataset SET spend = spend + 100 WHERE status = 'active'",
         confirmed=True,
     )
     assert update_confirmed.status_code == 200
 
     delete_preview = post_workspace_sql(
-        sid, token,
+        sid, headers,
         "DELETE FROM dataset WHERE status = 'cancelled'",
     )
     assert delete_preview.status_code == 200
     assert delete_preview.json()["confirmation_required"] is True
     delete_confirmed = post_workspace_sql(
-        sid, token,
+        sid, headers,
         "DELETE FROM dataset WHERE status = 'cancelled'",
         confirmed=True,
     )
@@ -97,19 +98,19 @@ def test_acceptance():
         "CREATE TABLE acceptance_copy AS SELECT * FROM dataset",
         "ALTER TABLE dataset ADD COLUMN loyalty INTEGER",
     ):
-        response = post_workspace_sql(sid, token, sql)
+        response = post_workspace_sql(sid, headers, sql)
         assert response.status_code == 200, (sql, response.text)
 
     rename_preview = post_workspace_sql(
         sid,
-        token,
+        headers,
         "ALTER TABLE dataset RENAME COLUMN loyalty TO loyalty_points",
     )
     assert rename_preview.status_code == 200
     assert rename_preview.json()["confirmation_required"] is True
     rename_confirmed = post_workspace_sql(
         sid,
-        token,
+        headers,
         "ALTER TABLE dataset RENAME COLUMN loyalty TO loyalty_points",
         confirmed=True,
     )
@@ -117,14 +118,14 @@ def test_acceptance():
 
     drop_preview = post_workspace_sql(
         sid,
-        token,
+        headers,
         "ALTER TABLE dataset DROP COLUMN loyalty_points",
     )
     assert drop_preview.status_code == 200
     assert drop_preview.json()["confirmation_required"] is True
     drop_confirmed = post_workspace_sql(
         sid,
-        token,
+        headers,
         "ALTER TABLE dataset DROP COLUMN loyalty_points",
         confirmed=True,
     )
@@ -132,7 +133,7 @@ def test_acceptance():
 
     merge_response = post_workspace_sql(
         sid,
-        token,
+        headers,
         "MERGE INTO dataset USING (SELECT 99 AS customer_id, 'Merge User' AS customer_name, "
         "'Delhi' AS city, 500 AS spend, 'active' AS status) s "
         "ON dataset.customer_id = s.customer_id "
@@ -143,14 +144,14 @@ def test_acceptance():
 
     pivot_response = post_workspace_sql(
         sid,
-        token,
+        headers,
         "PIVOT dataset ON city USING sum(spend)",
     )
     assert pivot_response.status_code == 200
 
     unpivot_response = post_workspace_sql(
         sid,
-        token,
+        headers,
         "UNPIVOT dataset ON spend INTO NAME metric VALUE amount",
     )
     assert unpivot_response.status_code == 200
@@ -161,12 +162,12 @@ def test_acceptance():
         "SELECT customer_id FROM dataset EXCEPT SELECT customer_id FROM acceptance_copy",
     )
     for sql in set_queries:
-        response = post_workspace_sql(sid, token, sql)
+        response = post_workspace_sql(sid, headers, sql)
         assert response.status_code == 200, (sql, response.text)
 
     drop_response = post_workspace_sql(
         sid,
-        token,
+        headers,
         "DROP TABLE acceptance_copy",
         confirmed=True,
     )
@@ -183,7 +184,7 @@ def test_acceptance():
 
     insert_before_apply = post_workspace_sql(
         sid,
-        token,
+        headers,
         "INSERT INTO dataset VALUES (6, 'Applied User', 'Kolkata', 900, 'active')",
     )
     assert insert_before_apply.status_code == 200
@@ -198,18 +199,17 @@ def test_acceptance():
     assert undone.status_code == 200
     assert len(undone.json()["working"][0]["rows"]) == original_count
 
-    cross = client.post("/api/workspaces", json={"datasets": [customers]})
+    cross = client.post("/api/workspaces", headers=other_headers, json={"datasets": [customers]})
     cross_sid = cross.json()["session_id"]
-    cross_token = cross.json()["owner_token"]
     cross_denied = client.post(
         f"/api/workspaces/{cross_sid}/sandbox/query",
-        headers={"X-Workspace-Owner-Token": token},
+        headers=headers,
         json={"sql": "SELECT * FROM dataset", "dataset_id": "customers"},
     )
     assert cross_denied.status_code == 403
     cross_ok = client.post(
         f"/api/workspaces/{cross_sid}/sandbox/query",
-        headers={"X-Workspace-Owner-Token": cross_token},
+        headers=other_headers,
         json={"sql": "SELECT * FROM dataset", "dataset_id": "customers"},
     )
     assert cross_ok.status_code == 200

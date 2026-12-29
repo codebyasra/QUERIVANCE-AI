@@ -1,28 +1,30 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.test_helpers import create_auth_headers
 
 
 def test_phase8_projects():
     client = TestClient(app)
+    headers = create_auth_headers(client)
+    other_headers = create_auth_headers(client)
     created = client.post(
         "/api/projects",
+        headers=headers,
         json={"name": "Revenue Analysis", "description": "Q4 analytics"},
     )
     assert created.status_code == 200
     payload = created.json()
     project = payload["project"]
     project_id = project["id"]
-    token = payload["owner_token"]
-    headers = {"X-Project-Owner-Token": token}
 
     listed = client.get("/api/projects", headers=headers)
     assert listed.status_code == 200
     assert any(p["id"] == project_id for p in listed.json()["projects"])
 
-    denied = client.get("/api/projects", headers={"X-Project-Owner-Token": "wrong"})
+    denied = client.get("/api/projects", headers=other_headers)
     assert denied.status_code == 200
-    assert denied.json()["projects"] == []
+    assert not any(p["id"] == project_id for p in denied.json()["projects"])
 
     renamed = client.patch(
         f"/api/projects/{project_id}",

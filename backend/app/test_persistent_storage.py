@@ -9,20 +9,23 @@ from fastapi.testclient import TestClient
 
 from app import dataset_store, project_store, storage_config, workspace_sessions
 from app.main import app
+from app.test_helpers import create_auth_headers
 
 
 def test_uploaded_file_is_durable_and_owner_scoped(tmp_path, monkeypatch):
     database_path = tmp_path / "persistent.sqlite3"
     upload_directory = tmp_path / "uploads"
+    monkeypatch.setattr(storage_config, "AUTH_DB_PATH", tmp_path / "auth.sqlite3")
     monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", database_path)
     monkeypatch.setattr(dataset_store, "UPLOAD_DIR", upload_directory)
-    token = str(uuid.uuid4())
     csv_content = b"customer,revenue\nNorth,125\nSouth,200\n"
 
     with TestClient(app) as client:
+        headers = create_auth_headers(client)
+        other_headers = create_auth_headers(client)
         uploaded = client.post(
             "/api/datasets/upload",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
             files={"file": ("regional.csv", csv_content, "text/csv")},
         )
         assert uploaded.status_code == 200
@@ -36,14 +39,14 @@ def test_uploaded_file_is_durable_and_owner_scoped(tmp_path, monkeypatch):
 
         downloaded = client.get(
             f"/api/datasets/{dataset_id}/file",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
         )
         assert downloaded.status_code == 200
         assert downloaded.content == csv_content
 
         synchronized = client.post(
             "/api/datasets/sync",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
             json={"datasets": [{
                 **dataset,
                 "rows": [
@@ -56,17 +59,17 @@ def test_uploaded_file_is_durable_and_owner_scoped(tmp_path, monkeypatch):
         assert synchronized.json()["datasets"][0]["rows"][0]["revenue"] == 130
         unchanged_original = client.get(
             f"/api/datasets/{dataset_id}/file",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
         )
         assert unchanged_original.content == csv_content
 
         denied_list = client.get(
             "/api/datasets",
-            headers={"X-Data-Owner-Token": str(uuid.uuid4())},
+            headers=other_headers,
         )
         denied_file = client.get(
             f"/api/datasets/{dataset_id}/file",
-            headers={"X-Data-Owner-Token": str(uuid.uuid4())},
+            headers=other_headers,
         )
         assert denied_list.status_code == 200
         assert denied_list.json()["datasets"] == []
@@ -74,24 +77,24 @@ def test_uploaded_file_is_durable_and_owner_scoped(tmp_path, monkeypatch):
 
         saved = client.put(
             "/api/workspace/state",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
             json={"state": {"charts": [{"id": "chart-1"}]}},
         )
         assert saved.status_code == 200
         client.put(
             "/api/workspace/state",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
             json={"state": {"sql_saved_queries": [{"id": "query-1"}]}},
         )
 
     with TestClient(app) as restarted_client:
         restored = restarted_client.get(
             "/api/datasets",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
         )
         state = restarted_client.get(
             "/api/workspace/state",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
         )
         assert restored.status_code == 200
         assert [item["id"] for item in restored.json()["datasets"]] == [dataset_id]
@@ -183,6 +186,7 @@ def test_render_requires_an_https_frontend_origin(monkeypatch):
 def test_xlsx_upload_preserves_source_file(tmp_path, monkeypatch):
     database_path = tmp_path / "xlsx.sqlite3"
     upload_directory = tmp_path / "uploads"
+    monkeypatch.setattr(storage_config, "AUTH_DB_PATH", tmp_path / "auth.sqlite3")
     monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", database_path)
     monkeypatch.setattr(dataset_store, "UPLOAD_DIR", upload_directory)
     content = io.BytesIO()
@@ -192,36 +196,33 @@ def test_xlsx_upload_preserves_source_file(tmp_path, monkeypatch):
         engine="openpyxl",
     )
     xlsx_content = content.getvalue()
-    token = str(uuid.uuid4())
 
     with TestClient(app) as client:
+        headers = create_auth_headers(client)
         uploaded = client.post(
             "/api/datasets/upload",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
             files={"file": ("totals.xlsx", xlsx_content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
         assert uploaded.status_code == 200
         assert uploaded.json()["rows"] == [{"department": "Sales", "total": 42}]
         downloaded = client.get(
             f"/api/datasets/{uploaded.json()['id']}/file",
-            headers={"X-Data-Owner-Token": token},
+            headers=headers,
         )
         assert downloaded.content == xlsx_content
 
 
 def test_project_workflow_uses_the_shared_stored_dataset(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage_config, "AUTH_DB_PATH", tmp_path / "auth.sqlite3")
     monkeypatch.setattr(project_store, "DB_PATH", tmp_path / "projects.sqlite3")
     monkeypatch.setattr(workspace_sessions, "DB_PATH", tmp_path / "sessions.sqlite3")
     monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", tmp_path / "datasets.sqlite3")
     monkeypatch.setattr(dataset_store, "UPLOAD_DIR", tmp_path / "uploads")
-    token = str(uuid.uuid4())
     dataset_id = "shared-sales"
-    headers = {
-        "X-Project-Owner-Token": token,
-        "X-Data-Owner-Token": token,
-    }
 
     with TestClient(app) as client:
+        headers = create_auth_headers(client)
         stored = client.post(
             "/api/datasets/sync",
             headers=headers,
@@ -273,11 +274,11 @@ def test_project_workflow_uses_the_shared_stored_dataset(tmp_path, monkeypatch):
 
 
 def test_project_resources_survive_a_new_app_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage_config, "AUTH_DB_PATH", tmp_path / "auth.sqlite3")
     monkeypatch.setattr(project_store, "DB_PATH", tmp_path / "projects.sqlite3")
-    token = str(uuid.uuid4())
-    headers = {"X-Project-Owner-Token": token}
 
     with TestClient(app) as first_client:
+        headers = create_auth_headers(first_client)
         created = first_client.post(
             "/api/projects",
             headers=headers,

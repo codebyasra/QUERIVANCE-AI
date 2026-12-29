@@ -11,6 +11,7 @@ import {
   FolderKanban,
   LayoutDashboard,
   Lightbulb,
+  LogOut,
   Menu,
   PanelLeft,
   Search,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react'
 import { DemoBadge, Logo, ThemeToggle, ToastContainer } from '../components/common/ui'
 import { HelpAssistant } from '../components/common/HelpAssistant'
+import { useAuth } from '../context/AuthContext'
 import { useWorkspace } from '../context/WorkspaceContext'
 
 const appNav = [
@@ -49,6 +51,7 @@ export default function DashboardLayout() {
   const [cmdOpen, setCmdOpen] = useState(false)
   const [query, setQuery] = useState('')
   const navigate = useNavigate()
+  const { user, logout } = useAuth()
 
   const {
     datasets,
@@ -218,10 +221,22 @@ export default function DashboardLayout() {
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-cyan-500 text-xs font-extrabold text-white">
               {initials}
             </div>
-            <div className={`min-w-0 text-sm ${col ? 'lg:hidden' : ''}`}>
-              <p className="truncate font-semibold">{profile.name}</p>
-              <p className="truncate text-xs text-muted">{profile.workspaceName}</p>
+            <div className={`min-w-0 flex-1 text-sm ${col ? 'lg:hidden' : ''}`}>
+              <p className="truncate font-semibold">{user?.full_name ?? profile.name}</p>
+              <p className="truncate text-xs text-muted">{user?.email ?? profile.workspaceName}</p>
             </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await logout()
+                navigate('/signin', { replace: true })
+              }}
+              title="Sign out"
+              aria-label="Sign out"
+              className={`rounded-lg p-1.5 text-muted hover:bg-elev hover:text-rose-600 ${col ? 'lg:hidden' : ''}`}
+            >
+              <LogOut size={15} />
+            </button>
           </div>
         </div>
       </aside>

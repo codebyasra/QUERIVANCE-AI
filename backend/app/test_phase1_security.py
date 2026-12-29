@@ -3,11 +3,13 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.sql_engine import execute_read_only_sql
 from app.sql_security import sanitize_sql_error, validate_read_only_sql
+from app.test_helpers import create_auth_headers
 import time
 
 
 def test_phase1_read_only_sql_security():
     client = TestClient(app)
+    headers = create_auth_headers(client)
     rows = [
         {"id": 1, "name": "Asha", "salary": 50000},
         {"id": 2, "name": "Ravi", "salary": 62000},
@@ -16,6 +18,7 @@ def test_phase1_read_only_sql_security():
 
     response = client.post(
         "/api/datasets/query",
+        headers=headers,
         json={"rows": rows, "sql": "WITH totals AS (SELECT SUM(salary) AS total FROM dataset) SELECT * FROM totals"},
     )
     assert response.status_code == 200
@@ -42,6 +45,7 @@ def test_phase1_read_only_sql_security():
 
         response = client.post(
             "/api/datasets/query",
+            headers=headers,
             json={"rows": rows, "sql": sql},
         )
         assert response.status_code == 400, (sql, response.status_code, response.text)
@@ -62,7 +66,7 @@ def test_phase1_read_only_sql_security():
         except ValueError:
             pass
 
-        response = client.post("/api/datasets/query", json={"rows": rows, "sql": sql})
+        response = client.post("/api/datasets/query", json={"rows": rows, "sql": sql}, headers=headers)
         assert response.status_code == 400
         assert "/path/" not in response.json().get("detail", "")
 
@@ -73,19 +77,20 @@ def test_phase1_read_only_sql_security():
         "LOAD httpfs",
     ]
     for sql in command_attacks:
-        response = client.post("/api/datasets/query", json={"rows": rows, "sql": sql})
+        response = client.post("/api/datasets/query", json={"rows": rows, "sql": sql}, headers=headers)
         assert response.status_code == 400
 
     response = client.post(
         "/api/datasets/query",
         json={"rows": rows, "sql": "SELECT * FROM dataset; SELECT 1"},
+        headers=headers,
     )
     assert response.status_code == 400
 
     user_a = [{"id": 1, "secret": "USER_A_ONLY"}]
     user_b = [{"id": 2, "secret": "USER_B_ONLY"}]
-    result_a = client.post("/api/datasets/query", json={"rows": user_a, "sql": "SELECT * FROM dataset"})
-    result_b = client.post("/api/datasets/query", json={"rows": user_b, "sql": "SELECT * FROM dataset"})
+    result_a = client.post("/api/datasets/query", json={"rows": user_a, "sql": "SELECT * FROM dataset"}, headers=headers)
+    result_b = client.post("/api/datasets/query", json={"rows": user_b, "sql": "SELECT * FROM dataset"}, headers=headers)
     assert result_a.status_code == 200
     assert result_b.status_code == 200
     assert result_a.json()["rows"] == [{"id": 1, "secret": "USER_A_ONLY"}]

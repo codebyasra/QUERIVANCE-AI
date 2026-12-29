@@ -20,3 +20,9 @@ services:
         value: 3.12.8
       - key: FRONTEND_ORIGINS
         sync: false
+      - key: AUTH_SECRET_KEY
+        generateValue: true
+      - key: AUTH_SESSION_HOURS
+        value: "168"
+      - key: ALLOW_INLINE_RESET_TOKEN
+        value: "false"

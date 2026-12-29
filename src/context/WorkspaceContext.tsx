@@ -1061,7 +1061,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   )
 
   const resetDemoWorkspace = useCallback(() => {
-    storage.remove(STORAGE_KEY)
+    storage.remove(storageKeyForUser(user?.id))
     const resetDatasets = SAMPLE_DATASETS
     setState({
       datasets: resetDatasets,
@@ -1074,7 +1074,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       reportVersion: CURRENT_REPORT_VERSION,
       pinnedInsightIds: [],
       dismissedInsightIds: [],
-      profile: DEFAULT_PROFILE,
+      profile: user
+        ? {
+            ...DEFAULT_PROFILE,
+            name: user.full_name,
+            email: user.email,
+            role: user.role || DEFAULT_PROFILE.role,
+            workspaceName: user.workspace_name || DEFAULT_PROFILE.workspaceName,
+          }
+        : DEFAULT_PROFILE,
       activity: [
         {
           id: `act-${Date.now()}`,
@@ -1085,8 +1093,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       ],
     })
     queueMicrotask(() => void syncServerDatasetsRef.current?.(resetDatasets))
-    notify('Demo workspace restored to defaults', 'success')
-  }, [notify])
+    notify('Workspace restored to starter datasets', 'success')
+  }, [notify, user])
 
   const activeDataset = useMemo(
     () => state.datasets.find(d => d.id === state.activeDatasetId) ?? state.datasets[0],

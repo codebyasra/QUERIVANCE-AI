@@ -3,10 +3,12 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.sql_security import classify_sql_statements
 from app.sql_engine import execute_sql_engine
+from app.test_helpers import create_auth_headers
 
 
 def test_phase3_sql_operations():
     client = TestClient(app)
+    headers = create_auth_headers(client)
     rows = [
         {"id": 1, "name": "Asha", "salary": 50000},
         {"id": 2, "name": "Ravi", "salary": 62000},
@@ -22,6 +24,7 @@ def test_phase3_sql_operations():
 
     classified = client.post(
         "/api/sql/classify",
+        headers=headers,
         json={"sql": "WITH x AS (SELECT * FROM dataset) SELECT * FROM x"},
     )
     assert classified.status_code == 200
@@ -29,6 +32,7 @@ def test_phase3_sql_operations():
 
     classified_mutation = client.post(
         "/api/sql/classify",
+        headers=headers,
         json={"sql": "INSERT INTO dataset VALUES (3, 'Meena', 58000); SELECT * FROM dataset"},
     )
     assert classified_mutation.status_code == 200
@@ -37,6 +41,7 @@ def test_phase3_sql_operations():
 
     converted_read = client.post(
         "/api/sql/convert",
+        headers=headers,
         json={
             "instruction": "List all rows where salary is greater than 50000",
             "columns": ["id", "name", "salary"],
@@ -50,6 +55,7 @@ def test_phase3_sql_operations():
 
     converted_mutation = client.post(
         "/api/sql/convert",
+        headers=headers,
         json={
             "instruction": "Create a column Bonus = Salary * 0.05",
             "columns": ["id", "name", "salary"],
@@ -72,6 +78,7 @@ def test_phase3_sql_operations():
 
     analyst_mutation = client.post(
         "/api/datasets/analyst",
+        headers=headers,
         json={
             "columns": ["id", "name", "salary"],
             "rows": rows,

@@ -141,14 +141,11 @@ export default function Home() {
               workspace.
             </p>
             <div className="mt-7 flex flex-col gap-3 sm:mt-8 sm:flex-row sm:flex-wrap">
-              <Link to="/app/overview" className="btn-primary w-full px-5 py-3 text-base sm:w-auto">
-                Launch Workspace <ArrowRight size={18} />
+              <Link to="/signup" className="btn-primary w-full px-5 py-3 text-base sm:w-auto">
+                Get Started <ArrowRight size={18} />
               </Link>
-              <Link to="/features" className="btn-ghost w-full px-5 py-3 text-base sm:w-auto">
+              <Link to="/features" className="btn-soft w-full px-5 py-3 text-base sm:w-auto">
                 Explore Features
-              </Link>
-              <Link to="/app/datasets" className="btn-soft w-full px-5 py-3 text-base sm:w-auto">
-                Upload CSV / Excel
               </Link>
             </div>
             <div className="mt-8 flex flex-wrap gap-x-6 gap-y-2 text-xs font-semibold text-muted">
@@ -344,18 +341,18 @@ export default function Home() {
                   Start analyzing your own CSV or Excel data right now
                 </h2>
                 <p className="mt-2 text-sm text-slate-300">
-                  No sign-up wall required—explore preloaded business datasets or drop your own files in the browser.
+                  Create your private workspace account in seconds—explore preloaded business datasets or upload your own files.
                 </p>
               </div>
               <div className="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:flex-wrap">
-                <Link to="/app/datasets" className="btn-primary w-full sm:w-auto">
-                  Upload Dataset <ArrowRight size={16} />
+                <Link to="/signup" className="btn-primary w-full sm:w-auto">
+                  Get Started <ArrowRight size={16} />
                 </Link>
                 <Link
-                  to="/app/overview"
+                  to="/signin"
                   className="btn w-full border border-white/20 bg-white/10 text-white hover:bg-white/20 sm:w-auto"
                 >
-                  View Overview
+                  Sign In
                 </Link>
               </div>
             </div>
