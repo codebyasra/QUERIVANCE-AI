@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import pandas as pd
 from pydantic import BaseModel
 
@@ -73,6 +73,9 @@ async def lifespan(_: FastAPI):
                 "FRONTEND_ORIGINS must contain the HTTPS origin of the deployed frontend."
             )
     prepare_storage()
+    if os.environ.get("MONGODB_URI", "").strip():
+        from app.mongo_backend import ping
+        ping()
     init_auth_db()
     init_project_db()
     init_workspace_db()
@@ -271,11 +274,18 @@ def home():
 
 @app.get("/api/health")
 def health():
-    return {
+    result = {
         "status": "healthy",
         "backend": "FastAPI",
         "application": "Queryvance AI",
     }
+    if os.environ.get("MONGODB_URI", "").strip():
+        from app.mongo_backend import ping
+        ping()
+        result["database"] = "mongodb"
+    else:
+        result["database"] = "sqlite-local"
+    return result
 
 
 @app.post("/api/auth/register")
@@ -744,6 +754,12 @@ def api_download_dataset_file(
         if not stored_file:
             raise HTTPException(status_code=404, detail="Original dataset file not found.")
         path, filename = stored_file
+        if isinstance(path, bytes):
+            return StreamingResponse(
+                io.BytesIO(path),
+                media_type="application/octet-stream",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
         return FileResponse(path, filename=filename)
     except HTTPException:
         raise

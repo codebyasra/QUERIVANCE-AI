@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from app import db_backend
 from app.storage_config import DATASET_DB_PATH, UPLOAD_DIR, remove_stored_file
 
 
@@ -21,22 +22,15 @@ def _token_hash(owner_token: str) -> str:
 
 
 @contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
-    connection = sqlite3.connect(DATASET_DB_PATH, timeout=10)
-    connection.row_factory = sqlite3.Row
-    try:
+def _connect() -> Iterator[Any]:
+    with db_backend.connect(DATASET_DB_PATH) as connection:
         yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
 
 
 def init_dataset_db() -> None:
-    DATASET_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if not db_backend.is_postgres() and not db_backend.is_mongodb():
+        DATASET_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     with _connect() as connection:
         connection.execute(
             """
@@ -56,13 +50,26 @@ def init_dataset_db() -> None:
             )
             """
         )
-        dataset_columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(datasets)")
-        }
-        if "is_sample" not in dataset_columns:
+        if db_backend.is_postgres():
             connection.execute(
-                "ALTER TABLE datasets ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0"
+                """
+                CREATE TABLE IF NOT EXISTS dataset_files (
+                    blob_key TEXT PRIMARY KEY,
+                    owner_token_hash TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    content BYTEA NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
             )
+        else:
+            dataset_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(datasets)")
+            }
+            if "is_sample" not in dataset_columns:
+                connection.execute(
+                    "ALTER TABLE datasets ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0"
+                )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS workspace_state (
@@ -133,19 +140,29 @@ def save_dataset(
     if file_content is not None and extension not in {".csv", ".xls", ".xlsx"}:
         raise ValueError("Only CSV, XLS and XLSX source files can be stored.")
     blob_key = f"{uuid.uuid4().hex}{extension}" if file_content is not None else None
-    blob_path = UPLOAD_DIR / blob_key if blob_key else None
+    blob_path = UPLOAD_DIR / blob_key if blob_key and not db_backend.is_mongodb() else None
     previous_blob: str | None = None
 
     with LOCK:
         init_dataset_db()
         with _connect() as connection:
+            if file_content is not None:
+                count = connection.execute(
+                    "SELECT COUNT(*) AS count FROM datasets "
+                    "WHERE owner_token_hash = ? AND blob_key IS NOT NULL "
+                    "AND is_sample = 0 AND id <> ?",
+                    (token_digest, dataset_id),
+                ).fetchone()["count"]
+                if count >= 10:
+                    raise ValueError("Each account can store at most 10 uploaded datasets.")
             previous = connection.execute(
                 "SELECT blob_key FROM datasets WHERE owner_token_hash = ? AND id = ?",
                 (token_digest, dataset_id),
             ).fetchone()
             previous_blob = previous["blob_key"] if previous else None
 
-        if blob_path is not None:
+        if blob_key is not None and not db_backend.is_postgres() and not db_backend.is_mongodb():
+            blob_path = UPLOAD_DIR / blob_key
             temporary_path = blob_path.with_suffix(blob_path.suffix + ".tmp")
             try:
                 temporary_path.write_bytes(file_content or b"")
@@ -156,6 +173,22 @@ def save_dataset(
 
         try:
             with _connect() as connection:
+                if blob_key is not None and db_backend.is_mongodb():
+                    from app.mongo_backend import store_file
+
+                    store_file(blob_key, file_content or b"", token_digest, safe_filename or "dataset")
+                elif blob_key is not None and db_backend.is_postgres():
+                    connection.execute(
+                        """
+                        INSERT INTO dataset_files (blob_key, owner_token_hash, filename, content, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(blob_key) DO UPDATE SET
+                            filename = excluded.filename,
+                            content = excluded.content,
+                            created_at = excluded.created_at
+                        """,
+                        (blob_key, token_digest, safe_filename or "dataset", file_content or b"", uploaded_at),
+                    )
                 connection.execute(
                     """
                     INSERT INTO datasets (
@@ -188,12 +221,20 @@ def save_dataset(
                         1 if dataset.get("isSample") else 0,
                     ),
                 )
+                if blob_key and previous_blob and previous_blob != blob_key and db_backend.is_postgres():
+                    connection.execute(
+                        "DELETE FROM dataset_files WHERE blob_key = ? AND owner_token_hash = ?",
+                        (previous_blob, token_digest),
+                    )
         except Exception:
             if blob_path and blob_path.exists():
                 blob_path.unlink()
             raise
 
-        if blob_key and previous_blob and previous_blob != blob_key:
+        if blob_key and previous_blob and previous_blob != blob_key and db_backend.is_mongodb():
+            from app.mongo_backend import remove_file
+            remove_file(previous_blob, token_digest)
+        elif blob_key and previous_blob and previous_blob != blob_key and not db_backend.is_postgres():
             remove_stored_file(previous_blob)
 
     return get_dataset(dataset_id, owner_token)
@@ -223,7 +264,7 @@ def get_dataset(dataset_id: str, owner_token: str) -> dict[str, Any] | None:
     return _to_dataset(row) if row else None
 
 
-def get_dataset_file(dataset_id: str, owner_token: str) -> tuple[Path, str] | None:
+def get_dataset_file(dataset_id: str, owner_token: str) -> tuple[Path | bytes, str] | None:
     token_digest = _token_hash(owner_token)
     with LOCK:
         init_dataset_db()
@@ -235,8 +276,25 @@ def get_dataset_file(dataset_id: str, owner_token: str) -> tuple[Path, str] | No
                 """,
                 (token_digest, dataset_id),
             ).fetchone()
-    if not row or not row["blob_key"]:
-        return None
+            if not row or not row["blob_key"]:
+                return None
+            if db_backend.is_postgres():
+                file_row = connection.execute(
+                    """
+                    SELECT content, filename FROM dataset_files
+                    WHERE blob_key = ? AND owner_token_hash = ?
+                    """,
+                    (row["blob_key"], token_digest),
+                ).fetchone()
+                if not file_row:
+                    return None
+                return bytes(file_row["content"]), file_row["filename"] or row["source_filename"] or "dataset"
+            if db_backend.is_mongodb():
+                from app.mongo_backend import read_file
+                stored = read_file(row["blob_key"], token_digest)
+                if not stored:
+                    return None
+                return stored
 
     blob_path = (UPLOAD_DIR / row["blob_key"]).resolve()
     if blob_path.parent != UPLOAD_DIR.resolve() or not blob_path.is_file():
@@ -259,7 +317,16 @@ def delete_dataset(dataset_id: str, owner_token: str) -> bool:
                 "DELETE FROM datasets WHERE owner_token_hash = ? AND id = ?",
                 (token_digest, dataset_id),
             )
-        remove_stored_file(row["blob_key"])
+            if row["blob_key"] and db_backend.is_postgres():
+                connection.execute(
+                    "DELETE FROM dataset_files WHERE blob_key = ? AND owner_token_hash = ?",
+                    (row["blob_key"], token_digest),
+                )
+        if row["blob_key"] and db_backend.is_mongodb():
+            from app.mongo_backend import remove_file
+            remove_file(row["blob_key"], token_digest)
+        elif not db_backend.is_postgres():
+            remove_stored_file(row["blob_key"])
     return True
 
 
@@ -285,7 +352,11 @@ def sync_datasets(datasets: list[dict[str, Any]], owner_token: str) -> list[dict
                     (token_digest, row["id"]),
                 )
         for row in removed:
-            remove_stored_file(row["blob_key"])
+            if db_backend.is_mongodb() and row["blob_key"]:
+                from app.mongo_backend import remove_file
+                remove_file(row["blob_key"], token_digest)
+            elif not db_backend.is_postgres():
+                remove_stored_file(row["blob_key"])
     return list_datasets(owner_token)
 
 

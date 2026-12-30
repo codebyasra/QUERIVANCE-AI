@@ -12,6 +12,31 @@ from app.main import app
 from app.test_helpers import create_auth_headers
 
 
+def test_uploaded_dataset_limit_is_ten_per_owner(tmp_path, monkeypatch):
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+    monkeypatch.setattr(dataset_store, "DATASET_DB_PATH", tmp_path / "datasets.sqlite3")
+    monkeypatch.setattr(dataset_store, "UPLOAD_DIR", tmp_path / "uploads")
+    owner = f"usr_{uuid.uuid4().hex}"
+    for index in range(10):
+        dataset_store.save_dataset(
+            {"id": f"upload-{index}", "name": f"upload-{index}.csv", "columns": ["n"], "rows": [{"n": index}]},
+            owner,
+            file_content=b"n\n1\n",
+            source_filename=f"upload-{index}.csv",
+        )
+    try:
+        dataset_store.save_dataset(
+            {"id": "upload-10", "name": "upload-10.csv", "columns": ["n"], "rows": [{"n": 10}]},
+            owner,
+            file_content=b"n\n10\n",
+            source_filename="upload-10.csv",
+        )
+    except ValueError as error:
+        assert "10 uploaded datasets" in str(error)
+    else:
+        raise AssertionError("The eleventh uploaded dataset must be rejected.")
+
+
 def test_uploaded_file_is_durable_and_owner_scoped(tmp_path, monkeypatch):
     database_path = tmp_path / "persistent.sqlite3"
     upload_directory = tmp_path / "uploads"
@@ -132,42 +157,26 @@ def test_legacy_sqlite_databases_copy_only_when_missing(tmp_path, monkeypatch):
         assert connection.execute("SELECT value FROM preserved").fetchone()[0] == "destination-data"
 
 
-def test_render_requires_a_persistent_storage_directory(monkeypatch):
+def test_render_requires_mongodb_without_persistent_disk(monkeypatch):
     monkeypatch.setenv("RENDER", "true")
     monkeypatch.delenv("QUERYVANCE_DATA_DIR", raising=False)
+    monkeypatch.delenv("MONGODB_URI", raising=False)
     try:
         storage_config.prepare_storage()
     except RuntimeError as error:
-        assert "QUERYVANCE_DATA_DIR" in str(error)
+        assert "MONGODB_URI" in str(error)
     else:
-        raise AssertionError("Render startup must require a persistent storage directory.")
+        raise AssertionError("Render startup must require MongoDB.")
 
 
-def test_render_requires_the_mounted_disk_and_keeps_uploads_on_it(
-    monkeypatch, tmp_path
-):
-    data_directory = Path("/var/data").resolve()
+def test_render_mongodb_does_not_require_or_create_a_disk(monkeypatch, tmp_path):
+    data_directory = tmp_path / "unused-data"
     monkeypatch.setenv("RENDER", "true")
-    monkeypatch.setenv("QUERYVANCE_DATA_DIR", "/var/data")
+    monkeypatch.setenv("MONGODB_URI", "mongodb://example.invalid/test")
     monkeypatch.setattr(storage_config, "DATA_DIR", data_directory)
     monkeypatch.setattr(storage_config, "UPLOAD_DIR", data_directory / "uploads")
-    monkeypatch.setattr(type(data_directory), "is_mount", lambda _: False)
-
-    try:
-        storage_config.prepare_storage()
-    except RuntimeError as error:
-        assert "/var/data" in str(error)
-    else:
-        raise AssertionError("Render startup must reject an unmounted data directory.")
-
-    monkeypatch.setattr(type(data_directory), "is_mount", lambda _: True)
-    monkeypatch.setattr(storage_config, "UPLOAD_DIR", tmp_path / "uploads")
-    try:
-        storage_config.prepare_storage()
-    except RuntimeError as error:
-        assert "QUERYVANCE_UPLOAD_DIR" in str(error)
-    else:
-        raise AssertionError("Render uploads must remain on the persistent disk.")
+    storage_config.prepare_storage()
+    assert not data_directory.exists()
 
 
 def test_render_requires_an_https_frontend_origin(monkeypatch):

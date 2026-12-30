@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from app import db_backend
 from app.sql_engine import execute_sql_engine
 from app.sql_security import (
     classify_sql_statements,
@@ -32,17 +33,9 @@ def hash_token(token: str) -> str:
 
 
 @contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
+def _connect() -> Iterator[Any]:
+    with db_backend.connect(DB_PATH) as conn:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def init_workspace_db() -> None:

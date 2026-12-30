@@ -14,25 +14,31 @@ DATASET_DB_PATH = DATA_DIR / ".queryvance_data.sqlite3"
 AUTH_DB_PATH = DATA_DIR / ".auth_users.sqlite3"
 
 
+def get_database_url() -> str:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def get_mongodb_uri() -> str:
+    return os.environ.get("MONGODB_URI", "").strip()
+
+
+def is_external_db_configured() -> bool:
+    return bool(get_database_url())
+
+
 def prepare_storage() -> None:
     if os.environ.get("RENDER"):
-        if not os.environ.get("QUERYVANCE_DATA_DIR"):
-            raise RuntimeError(
-                "QUERYVANCE_DATA_DIR must point to a Render persistent disk mount."
-            )
-        if DATA_DIR != Path("/var/data").resolve() or not DATA_DIR.is_mount():
-            raise RuntimeError(
-                "QUERYVANCE_DATA_DIR must be the mounted Render disk at /var/data."
-            )
-        if UPLOAD_DIR != DATA_DIR and DATA_DIR not in UPLOAD_DIR.parents:
-            raise RuntimeError(
-                "QUERYVANCE_UPLOAD_DIR must be inside the Render persistent disk."
-            )
+        if get_mongodb_uri():
+            return
+        raise RuntimeError("MONGODB_URI is required on Render; local SQLite is disabled in production.")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-    if DATA_DIR == BACKEND_DIR:
+    if DATA_DIR == BACKEND_DIR or is_external_db_configured() or get_mongodb_uri():
         return
 
     for filename in (

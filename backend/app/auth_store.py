@@ -16,7 +16,7 @@ from typing import Any, Iterator
 from urllib.parse import quote
 import uuid
 
-from app import storage_config
+from app import db_backend, storage_config
 
 
 LOCK = threading.RLock()
@@ -54,19 +54,9 @@ def _get_secret_key() -> bytes:
 
 
 @contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
-    path = _db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
+def _connect() -> Iterator[Any]:
+    with db_backend.connect(_db_path()) as conn:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def init_auth_db() -> None:
