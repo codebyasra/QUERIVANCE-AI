@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.test_helpers import create_auth_headers
 
 
 def test_website_assistant_features_troubleshooting_and_privacy():
@@ -94,3 +95,26 @@ def test_website_assistant_features_troubleshooting_and_privacy():
         )
         assert res_secret.status_code == 200
         assert "cannot access" in res_secret.json()["reply"].lower()
+
+
+def test_assistant_chat_recognizes_authenticated_bearer_session():
+    with TestClient(app) as client:
+        headers = create_auth_headers(client)
+        response = client.post(
+            "/api/assistant/chat",
+            headers=headers,
+            json={"messages": [{"role": "user", "content": "hello"}]},
+        )
+        assert response.status_code == 200, response.text
+        routes = response.json().get("suggested_routes", [])
+        assert any(route.get("to") == "/app/datasets" for route in routes)
+
+
+def test_assistant_rejects_an_invalid_presented_session():
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/assistant/chat",
+            headers={"Authorization": "Bearer invalid-session-token"},
+            json={"messages": [{"role": "user", "content": "hello"}]},
+        )
+        assert response.status_code == 401

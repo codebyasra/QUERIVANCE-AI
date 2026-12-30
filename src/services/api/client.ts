@@ -1,5 +1,6 @@
 import { API_BASE_URL, IS_BACKEND_CONNECTED } from '../../config/app'
 import { QueryResult, Row } from '../../types/workspace'
+import { authenticatedApiFetch } from '../api'
 
 export interface HealthStatus {
   connected: boolean
@@ -12,12 +13,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!IS_BACKEND_CONNECTED) {
     throw new Error('Backend is not connected (IS_BACKEND_CONNECTED = false).')
   }
-  const res = await fetch(`${API_BASE_URL}${path}`, {
+  const headers = new Headers(init?.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  const res = await authenticatedApiFetch(path, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    headers,
   })
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText)
@@ -33,7 +33,7 @@ export const apiClient = {
     try {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 3000)
-      const res = await fetch(`${url}/health`, { signal: controller.signal })
+      const res = await authenticatedApiFetch(`${url}/api/health`, { signal: controller.signal })
       clearTimeout(timer)
       const latencyMs = Math.round(performance.now() - started)
       if (!res.ok) {

@@ -145,7 +145,13 @@ def optional_authenticated_user(
     token = _extract_bearer_token(request, authorization)
     if not token:
         return None
-    return verify_session_token(token)
+    user = verify_session_token(token)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired or is invalid. Please sign in again.",
+        )
+    return user
 
 
 # ---------------------------------------------------------------------------

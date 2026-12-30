@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { DemoBadge, Logo, ThemeToggle, ToastContainer } from '../components/common/ui'
 import { HelpAssistant } from '../components/common/HelpAssistant'
+import { DEMO_MODE } from '../config/app'
 import { useAuth } from '../context/AuthContext'
 import { useWorkspace } from '../context/WorkspaceContext'
 
@@ -228,11 +229,12 @@ export default function DashboardLayout() {
             <button
               type="button"
               onClick={async () => {
+                if (!window.confirm('Log out of Queryvance AI? Your saved workspace data will remain in your account.')) return
                 await logout()
                 navigate('/signin', { replace: true })
               }}
-              title="Sign out"
-              aria-label="Sign out"
+              title="Log out"
+              aria-label="Log out"
               className={`rounded-lg p-1.5 text-muted hover:bg-elev hover:text-rose-600 ${col ? 'lg:hidden' : ''}`}
             >
               <LogOut size={15} />
@@ -294,7 +296,7 @@ export default function DashboardLayout() {
           )}
 
           <span className="hidden sm:inline-flex">
-            <DemoBadge label="Demo mode" />
+            <DemoBadge label={DEMO_MODE ? 'Demo mode' : 'Live mode'} />
           </span>
           <ThemeToggle />
         </header>

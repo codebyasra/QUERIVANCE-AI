@@ -24,6 +24,53 @@ const Insights = lazy(() => import('./pages/dashboard/Insights'))
 const Reports = lazy(() => import('./pages/dashboard/Reports'))
 const Settings = lazy(() => import('./pages/dashboard/Settings'))
 
+function RoutedWorkspace() {
+  const { user } = useAuth()
+
+  return (
+    <WorkspaceProvider key={user?.id ?? 'anonymous'}>
+      <Suspense
+        fallback={
+          <div className="flex min-h-[50vh] items-center justify-center p-10 text-sm text-muted">
+            Loading Queryvance AI…
+          </div>
+        }
+      >
+        <Routes>
+          <Route element={<PublicLayout />}>
+            <Route path="/" element={<Home />} />
+            <Route path="/features" element={<Features />} />
+            <Route path="/solutions" element={<Solutions />} />
+            <Route path="/signin" element={<SignIn />} />
+            <Route path="/signup" element={<SignUp />} />
+          </Route>
+          <Route
+            path="/app"
+            element={
+              <RequireAuth>
+                <DashboardLayout />
+              </RequireAuth>
+            }
+          >
+            <Route index element={<Navigate to="overview" replace />} />
+            <Route path="overview" element={<Overview />} />
+            <Route path="workspace" element={<Workspace />} />
+            <Route path="datasets" element={<Datasets />} />
+            <Route path="sql" element={<SQLWorkspace />} />
+            <Route path="projects" element={<ProjectWorkspace />} />
+            <Route path="documents" element={<Documents />} />
+            <Route path="visualizations" element={<Visualizations />} />
+            <Route path="insights" element={<Insights />} />
+            <Route path="reports" element={<Reports />} />
+            <Route path="settings" element={<Settings />} />
+          </Route>
+          <Route path="*" element={<NotFound />} />
+        </Routes>
+      </Suspense>
+    </WorkspaceProvider>
+  )
+}
+
 function RequireAuth({ children }: { children: ReactNode }) {
   const { isAuthenticated, authReady } = useAuth()
   const location = useLocation()
@@ -47,48 +94,9 @@ export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
-        <WorkspaceProvider>
-          <BrowserRouter>
-            <Suspense
-              fallback={
-                <div className="flex min-h-[50vh] items-center justify-center p-10 text-sm text-muted">
-                  Loading Queryvance AI…
-                </div>
-              }
-            >
-              <Routes>
-                <Route element={<PublicLayout />}>
-                  <Route path="/" element={<Home />} />
-                  <Route path="/features" element={<Features />} />
-                  <Route path="/solutions" element={<Solutions />} />
-                  <Route path="/signin" element={<SignIn />} />
-                  <Route path="/signup" element={<SignUp />} />
-                </Route>
-                <Route
-                  path="/app"
-                  element={
-                    <RequireAuth>
-                      <DashboardLayout />
-                    </RequireAuth>
-                  }
-                >
-                  <Route index element={<Navigate to="overview" replace />} />
-                  <Route path="overview" element={<Overview />} />
-                  <Route path="workspace" element={<Workspace />} />
-                  <Route path="datasets" element={<Datasets />} />
-                  <Route path="sql" element={<SQLWorkspace />} />
-                  <Route path="projects" element={<ProjectWorkspace />} />
-                  <Route path="documents" element={<Documents />} />
-                  <Route path="visualizations" element={<Visualizations />} />
-                  <Route path="insights" element={<Insights />} />
-                  <Route path="reports" element={<Reports />} />
-                  <Route path="settings" element={<Settings />} />
-                </Route>
-                <Route path="*" element={<NotFound />} />
-              </Routes>
-            </Suspense>
-          </BrowserRouter>
-        </WorkspaceProvider>
+        <BrowserRouter>
+          <RoutedWorkspace />
+        </BrowserRouter>
       </AuthProvider>
     </ThemeProvider>
   )

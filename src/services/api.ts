@@ -35,7 +35,8 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   }
   let response: Response
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    const url = /^https?:\/\//i.test(path) ? path : `${API_BASE_URL}${path}`
+    response = await fetch(url, {
       ...init,
       headers,
       credentials: 'include',
@@ -50,6 +51,10 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
     unauthorizedHandler?.()
   }
   return response
+}
+
+export function authenticatedApiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  return apiFetch(path, init)
 }
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {

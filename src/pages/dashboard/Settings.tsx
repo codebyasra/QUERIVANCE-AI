@@ -30,6 +30,7 @@ export default function Settings() {
   const [health, setHealth] = useState<HealthStatus | null>(null)
   const [checking, setChecking] = useState(false)
   const [savingAccount, setSavingAccount] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const [accountMessage, setAccountMessage] = useState('')
   const [accountError, setAccountError] = useState('')
 
@@ -65,6 +66,19 @@ export default function Settings() {
       setHealth(await apiClient.checkHealth())
     } finally {
       setChecking(false)
+    }
+  }
+
+  const confirmLogout = async () => {
+    if (!window.confirm('Log out of Queryvance AI? Your saved workspace data will remain in your account.')) {
+      return
+    }
+    setLoggingOut(true)
+    try {
+      await logout()
+      navigate('/signin', { replace: true })
+    } finally {
+      setLoggingOut(false)
     }
   }
 
@@ -148,12 +162,10 @@ export default function Settings() {
             <button
               type="button"
               className="btn-ghost"
-              onClick={async () => {
-                await logout()
-                navigate('/signin', { replace: true })
-              }}
+              onClick={() => void confirmLogout()}
+              disabled={loggingOut}
             >
-              <LogOut size={15} /> Sign out
+              <LogOut size={15} /> {loggingOut ? 'Logging out…' : 'Log out'}
             </button>
           </div>
         </form>
