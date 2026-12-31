@@ -9,6 +9,7 @@ foreign-key relationships are preserved.
 from contextlib import contextmanager
 import io
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -19,6 +20,7 @@ from pymongo import MongoClient
 import gridfs
 
 _lock = threading.RLock()
+logger = logging.getLogger(__name__)
 _client: MongoClient | None = None
 _schemas: dict[str, dict[str, str]] = {}
 
@@ -28,11 +30,15 @@ def _database():
     uri = os.environ.get("MONGODB_URI", "").strip()
     if not uri:
         raise RuntimeError("MONGODB_URI is required for MongoDB storage.")
-    if _client is None:
-        _client = MongoClient(uri, serverSelectionTimeoutMS=10000, appname="QueryvanceAI")
-    name = os.environ.get("MONGODB_DATABASE", "queryvance").strip()
+    name = os.environ.get("MONGODB_DATABASE", "queryvance_ai").strip()
     if not name:
         raise RuntimeError("MONGODB_DATABASE cannot be empty.")
+    if _client is None:
+        _client = MongoClient(uri, serverSelectionTimeoutMS=10000, appname="QueryvanceAI")
+        logger.info(
+            "MongoDB selected database=%s auth_collection=auth_users__users",
+            name,
+        )
     return _client[name]
 
 

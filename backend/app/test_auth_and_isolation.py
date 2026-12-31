@@ -239,3 +239,38 @@ def test_legacy_mixed_case_email_can_login_without_changing_password(tmp_path, m
             json={"full_name": "Duplicate User", "email": "LEGACY@example.com", "password": "Password456"},
         )
         assert duplicate.status_code == 400
+
+
+def test_login_diagnostics_exclude_credentials_and_identifiers(tmp_path, monkeypatch, caplog):
+    _isolate_dbs(monkeypatch, tmp_path)
+    email = "diagnostic@example.com"
+    password = "SecretPassword123"
+    caplog.set_level("INFO", logger="app.auth_store")
+
+    with TestClient(app) as client:
+        registered = client.post(
+            "/api/auth/register",
+            json={"full_name": "Diagnostic User", "email": email, "password": password},
+        )
+        assert registered.status_code == 200
+        caplog.clear()
+
+        successful = client.post(
+            "/api/auth/login",
+            json={"email": email, "password": password},
+        )
+        assert successful.status_code == 200
+        assert "account_found=true password_verified=True" in caplog.text
+        assert email not in caplog.text
+        assert password not in caplog.text
+        caplog.clear()
+
+        failed = client.post(
+            "/api/auth/login",
+            json={"email": email, "password": "IncorrectPassword123"},
+        )
+        assert failed.status_code == 401
+        assert "account_found=true password_verified=False" in caplog.text
+        assert email not in caplog.text
+        assert password not in caplog.text
+        assert "IncorrectPassword123" not in caplog.text

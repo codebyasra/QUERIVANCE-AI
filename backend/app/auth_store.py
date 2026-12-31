@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import logging
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from app import db_backend, storage_config
 
 
 LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
 PBKDF2_ITERATIONS = 200_000
 DEFAULT_SESSION_HOURS = 168  # 7 days
 RESET_TOKEN_MINUTES = 15
@@ -300,7 +302,16 @@ def authenticate_user(email: str, password: str) -> dict[str, Any]:
                 "SELECT * FROM users WHERE lower(trim(email)) = ?", (cleaned_email,)
             ).fetchone()
 
-    if not row or not _verify_password(password, row["password_hash"]):
+    if row is None:
+        logger.info("Login result account_found=false password_verified=not_run")
+        raise PermissionError("Invalid email or password.")
+
+    password_verified = _verify_password(password, row["password_hash"])
+    logger.info(
+        "Login result account_found=true password_verified=%s",
+        password_verified,
+    )
+    if not password_verified:
         raise PermissionError("Invalid email or password.")
 
     token, expires_at = _issue_session(row["id"])

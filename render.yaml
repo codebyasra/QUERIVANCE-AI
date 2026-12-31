@@ -13,7 +13,7 @@ services:
       - key: MONGODB_URI
         sync: false
       - key: MONGODB_DATABASE
-        value: queryvance
+        value: queryvance_ai
       - key: FRONTEND_ORIGINS
         sync: false
       - key: FRONTEND_URL

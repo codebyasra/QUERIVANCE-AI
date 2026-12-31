@@ -312,3 +312,26 @@ def test_project_resources_survive_a_new_app_lifecycle(tmp_path, monkeypatch):
         )
         assert restored.status_code == 200
         assert restored.json()["resources"]["saved_queries"][0]["id"] == "monthly-revenue"
+
+
+def test_mongodb_database_defaults_to_queryvance_ai_without_connecting(monkeypatch):
+    from app import mongo_backend
+
+    class FakeDatabase:
+        def __init__(self, name):
+            self.name = name
+
+    class FakeMongoClient:
+        def __init__(self, uri, **kwargs):
+            self.uri = uri
+
+        def __getitem__(self, name):
+            return FakeDatabase(name)
+
+    monkeypatch.setattr(mongo_backend, "_client", None)
+    monkeypatch.setattr(mongo_backend, "MongoClient", FakeMongoClient)
+    monkeypatch.setenv("MONGODB_URI", "mongodb+srv://redacted.invalid/example")
+    monkeypatch.delenv("MONGODB_DATABASE", raising=False)
+
+    selected = mongo_backend._database()
+    assert selected.name == "queryvance_ai"

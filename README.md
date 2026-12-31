@@ -43,7 +43,7 @@ https://querivanceai.vercel.app/
 The existing local SQLite files and `backend/uploads` directory are the migration source. The migration command opens SQLite in read-only mode and leaves all source files in place. It copies account records, projects and workflow runs, stored datasets, workspace state, and SQL workspace sessions into MongoDB. Source dataset files are stored in the `dataset_files` GridFS bucket.
 
 1. Create a MongoDB Atlas database user and cluster, allow the Render service's outbound access (or temporarily use `0.0.0.0/0`), and copy the SRV connection string.
-2. From `backend`, set `MONGODB_URI` and optionally `MONGODB_DATABASE=queryvance`, then run `python -m scripts.migrate_sqlite_to_mongodb`. The script pings Atlas, copies existing stores, verifies record counts and GridFS file hashes, and does not delete local data.
+2. From `backend`, set `MONGODB_URI` and optionally `MONGODB_DATABASE=queryvance_ai`, then run `python -m scripts.migrate_sqlite_to_mongodb`. The script pings Atlas, copies existing stores, verifies record counts and GridFS file hashes, and does not delete local data.
 3. Deploy the backend on Render with `MONGODB_URI`, `MONGODB_DATABASE`, `AUTH_SECRET_KEY`, `FRONTEND_ORIGINS`, and `FRONTEND_URL`. No persistent disk is used. Keep the generated `AUTH_SECRET_KEY` stable across deploys.
 4. On Vercel, set `VITE_API_BASE_URL` to the Render service URL, `VITE_BACKEND_CONNECTED=true`, and `VITE_DEMO_MODE=false`. Add the final Vercel origin to Render's `FRONTEND_ORIGINS`, then redeploy the Render service.
 
