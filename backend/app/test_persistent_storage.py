@@ -335,3 +335,116 @@ def test_mongodb_database_defaults_to_queryvance_ai_without_connecting(monkeypat
 
     selected = mongo_backend._database()
     assert selected.name == "queryvance_ai"
+
+
+def test_mongo_auth_load_materializes_existing_document_for_login_query(monkeypatch, caplog):
+    from app import auth_store, mongo_backend
+
+    password_hash = auth_store._hash_password("ExistingAccount123")
+    user_document = {
+        "_id": "existing-user-id",
+        "id": "existing-user-id",
+        "full_name": "Existing Account",
+        "email": "Existing@Example.com ",
+        "password_hash": password_hash,
+        "owner_key": "redacted-owner-key",
+        "role": "Data Analyst",
+        "workspace_name": "Existing Workspace",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    users_ddl = """CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        owner_key TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL,
+        workspace_name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )"""
+
+    class FakeCollection:
+        def __init__(self, documents=None, one=None):
+            self.documents = documents or []
+            self.one = one
+
+        def find_one(self, query):
+            return self.one
+
+        def find(self, query, projection):
+            return [{key: value for key, value in item.items() if key != "_id"} for item in self.documents]
+
+        def count_documents(self, query):
+            return len(self.documents)
+
+    class FakeDatabase:
+        def __getitem__(self, name):
+            if name == "_qv_sqlite_schemas":
+                return FakeCollection(one={"_id": "auth_users", "tables": {"users": users_ddl}})
+            if name == "auth_users__users":
+                return FakeCollection(documents=[user_document])
+            raise AssertionError(f"Unexpected collection requested: {name}")
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        caplog.set_level("INFO", logger="app.mongo_backend")
+        mongo_backend._load(FakeDatabase(), "auth_users", conn)
+        row = conn.execute(
+            "SELECT * FROM users WHERE lower(trim(email)) = ?", ("existing@example.com",)
+        ).fetchone()
+        assert row is not None
+        assert row["id"] == "existing-user-id"
+        assert row["email"] == "Existing@Example.com "
+        assert row["password_hash"] == password_hash
+        assert auth_store._verify_password("ExistingAccount123", row["password_hash"])
+        assert "schema_present=True users_table_present=True collection_documents=1 sqlite_rows_loaded=1" in caplog.text
+        assert "Existing@Example.com" not in caplog.text
+        assert password_hash not in caplog.text
+    finally:
+        conn.close()
+
+
+def test_mongo_auth_load_refuses_missing_schema_without_writing_existing_users(monkeypatch):
+    from app import mongo_backend
+
+    class FakeCollection:
+        def __init__(self, documents=0):
+            self.documents = documents
+            self.write_called = False
+
+        def find_one(self, query):
+            return None
+
+        def count_documents(self, query):
+            return self.documents
+
+        def delete_many(self, query):
+            self.write_called = True
+
+    class FakeDatabase:
+        def __init__(self):
+            self.schemas = FakeCollection()
+            self.users = FakeCollection(documents=1)
+
+        def __getitem__(self, name):
+            if name == "_qv_sqlite_schemas":
+                return self.schemas
+            if name == "auth_users__users":
+                return self.users
+            raise AssertionError(f"Unexpected collection requested: {name}")
+
+    database = FakeDatabase()
+    monkeypatch.setattr(mongo_backend, "_database", lambda: database)
+
+    try:
+        with mongo_backend.connect(Path(".auth_users.sqlite3")):
+            raise AssertionError("Connection should fail closed before yielding.")
+    except RuntimeError as error:
+        assert "schema metadata is missing" in str(error)
+    else:
+        raise AssertionError("Missing auth schema must be rejected.")
+
+    assert database.users.write_called is False

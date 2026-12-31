@@ -120,7 +120,24 @@ def _collection(db, key: str, table: str):
 
 
 def _load(db, key: str, conn: sqlite3.Connection) -> None:
-    meta = db["_qv_sqlite_schemas"].find_one({"_id": key}) or {"tables": {}}
+    schema_doc = db["_qv_sqlite_schemas"].find_one({"_id": key})
+    meta = schema_doc or {"tables": {}}
+    auth_collection_documents = None
+    auth_rows_loaded = 0
+    if key == "auth_users":
+        auth_collection_documents = _collection(db, key, "users").count_documents({})
+        if auth_collection_documents and "users" not in meta.get("tables", {}):
+            logger.error(
+                "Mongo auth materialization refused schema_present=%s users_table_present=false "
+                "collection_documents=%s; persisted auth records were not changed",
+                schema_doc is not None,
+                auth_collection_documents,
+            )
+            raise RuntimeError(
+                "MongoDB auth users exist but the auth schema metadata is missing; "
+                "refusing to overwrite persisted auth records."
+            )
+
     for table, ddl in meta.get("tables", {}).items():
         conn.execute(ddl)
         safe = table.replace('"', '""')
@@ -135,7 +152,22 @@ def _load(db, key: str, conn: sqlite3.Connection) -> None:
             values = [document.get(name) for name in names]
             placeholders = ",".join("?" for _ in names)
             quoted = ",".join('"' + name.replace('"', '""') + '"' for name in names)
-            conn.execute(f'INSERT OR IGNORE INTO "{safe}" ({quoted}) VALUES ({placeholders})', values)
+            result = conn.execute(
+                f'INSERT OR IGNORE INTO "{safe}" ({quoted}) VALUES ({placeholders})',
+                values,
+            )
+            if key == "auth_users" and table == "users" and result.rowcount > 0:
+                auth_rows_loaded += 1
+
+    if key == "auth_users":
+        logger.info(
+            "Mongo auth materialization schema_present=%s users_table_present=%s "
+            "collection_documents=%s sqlite_rows_loaded=%s",
+            schema_doc is not None,
+            "users" in meta.get("tables", {}),
+            auth_collection_documents,
+            auth_rows_loaded,
+        )
 
 
 def _save(db, key: str, conn: sqlite3.Connection) -> None:
