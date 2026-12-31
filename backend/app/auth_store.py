@@ -40,6 +40,10 @@ def _get_secret_key() -> bytes:
     env_key = os.environ.get("AUTH_SECRET_KEY", "").strip()
     if env_key:
         return env_key.encode("utf-8")
+    if os.environ.get("RENDER"):
+        raise RuntimeError(
+            "AUTH_SECRET_KEY is required on Render; filesystem secret fallback is disabled."
+        )
 
     # Persist a local generated secret alongside the SQLite databases so sessions
     # survive dev restarts without hardcoding a secret in source control.

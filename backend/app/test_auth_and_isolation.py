@@ -274,3 +274,28 @@ def test_login_diagnostics_exclude_credentials_and_identifiers(tmp_path, monkeyp
         assert email not in caplog.text
         assert password not in caplog.text
         assert "IncorrectPassword123" not in caplog.text
+
+
+def test_render_requires_auth_secret_without_touching_data_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("AUTH_SECRET_KEY", raising=False)
+    monkeypatch.setattr(storage_config, "DATA_DIR", tmp_path / "var" / "data")
+
+    try:
+        auth_store._get_secret_key()
+    except RuntimeError as error:
+        assert "AUTH_SECRET_KEY is required on Render" in str(error)
+    else:
+        raise AssertionError("Render must not generate an auth secret on disk.")
+
+    assert not storage_config.DATA_DIR.exists()
+
+
+def test_local_auth_secret_file_fallback_still_works(monkeypatch, tmp_path):
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.delenv("AUTH_SECRET_KEY", raising=False)
+    monkeypatch.setattr(storage_config, "DATA_DIR", tmp_path / "local-data")
+
+    secret = auth_store._get_secret_key()
+    assert secret
+    assert (storage_config.DATA_DIR / ".auth_secret").is_file()
