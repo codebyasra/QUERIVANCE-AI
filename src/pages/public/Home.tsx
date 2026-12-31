@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useAuth } from '../../context/AuthContext'
 import { Link } from 'react-router-dom'
 import {
   Activity,
@@ -93,6 +94,8 @@ const pillars = [
 ]
 
 export default function Home() {
+  const { authReady, isAuthenticated } = useAuth()
+  const getStartedTo = authReady && isAuthenticated ? '/app/overview' : '/signin'
   const [activeTab, setActiveTab] = useState<(typeof showcaseTabs)[number]['id']>('sales')
   const current = showcaseTabs.find(t => t.id === activeTab) ?? showcaseTabs[0]
 
@@ -141,7 +144,7 @@ export default function Home() {
               workspace.
             </p>
             <div className="mt-7 flex flex-col gap-3 sm:mt-8 sm:flex-row sm:flex-wrap">
-              <Link to="/signup" className="btn-primary w-full px-5 py-3 text-base sm:w-auto">
+              <Link to={getStartedTo} className="btn-primary w-full px-5 py-3 text-base sm:w-auto">
                 Get Started <ArrowRight size={18} />
               </Link>
               <Link to="/features" className="btn-soft w-full px-5 py-3 text-base sm:w-auto">
@@ -345,7 +348,7 @@ export default function Home() {
                 </p>
               </div>
               <div className="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:flex-wrap">
-                <Link to="/signup" className="btn-primary w-full sm:w-auto">
+                <Link to={getStartedTo} className="btn-primary w-full sm:w-auto">
                   Get Started <ArrowRight size={16} />
                 </Link>
                 <Link
