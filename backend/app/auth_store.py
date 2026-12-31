@@ -255,7 +255,7 @@ def register_user(full_name: str, email: str, password: str) -> dict[str, Any]:
         init_auth_db()
         with _connect() as conn:
             existing = conn.execute(
-                "SELECT id FROM users WHERE email = ?", (cleaned_email,)
+                "SELECT id FROM users WHERE lower(trim(email)) = ?", (cleaned_email,)
             ).fetchone()
             if existing:
                 raise ValueError("An account with this email address already exists.")
@@ -297,7 +297,7 @@ def authenticate_user(email: str, password: str) -> dict[str, Any]:
         init_auth_db()
         with _connect() as conn:
             row = conn.execute(
-                "SELECT * FROM users WHERE email = ?", (cleaned_email,)
+                "SELECT * FROM users WHERE lower(trim(email)) = ?", (cleaned_email,)
             ).fetchone()
 
     if not row or not _verify_password(password, row["password_hash"]):
@@ -419,7 +419,7 @@ def request_password_reset(email: str) -> dict[str, Any]:
         init_auth_db()
         with _connect() as conn:
             user = conn.execute(
-                "SELECT id FROM users WHERE email = ?", (cleaned_email,)
+                "SELECT id FROM users WHERE lower(trim(email)) = ?", (cleaned_email,)
             ).fetchone()
             if not user:
                 # Never reveal whether an email is registered
@@ -507,7 +507,7 @@ def reset_user_password(email: str, token: str, new_password: str) -> dict[str, 
         init_auth_db()
         with _connect() as conn:
             user = conn.execute(
-                "SELECT id FROM users WHERE email = ?", (cleaned_email,)
+                "SELECT id FROM users WHERE lower(trim(email)) = ?", (cleaned_email,)
             ).fetchone()
             if not user:
                 raise ValueError("Invalid or expired password reset code.")

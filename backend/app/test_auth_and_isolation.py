@@ -206,3 +206,36 @@ def test_user_data_isolation_and_persistence_across_restarts(tmp_path, monkeypat
         assert [d["id"] for d in restored_ds] == [ds_a_id]
         assert [p["id"] for p in restored_projs] == [proj_a_id]
         assert restored_state == {"charts": [{"id": "chart-a"}]}
+
+
+def test_legacy_mixed_case_email_can_login_without_changing_password(tmp_path, monkeypatch):
+    _isolate_dbs(monkeypatch, tmp_path)
+
+    with TestClient(app) as client:
+        registered = client.post(
+            "/api/auth/register",
+            json={"full_name": "Legacy User", "email": "legacy@example.com", "password": "Password123"},
+        )
+        assert registered.status_code == 200
+        user_id = registered.json()["user"]["id"]
+
+        # Model a pre-normalization record without touching any production data.
+        with closing(sqlite3.connect(tmp_path / "auth.sqlite3")) as conn:
+            conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (" Legacy@Example.com ", user_id),
+            )
+            conn.commit()
+
+        login = client.post(
+            "/api/auth/login",
+            json={"email": "legacy@example.com", "password": "Password123"},
+        )
+        assert login.status_code == 200
+        assert login.json()["user"]["id"] == user_id
+
+        duplicate = client.post(
+            "/api/auth/register",
+            json={"full_name": "Duplicate User", "email": "LEGACY@example.com", "password": "Password456"},
+        )
+        assert duplicate.status_code == 400
